@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+
+import { readFile, writeFile } from 'node:fs/promises';
+import { parseArgs } from 'node:util';
+
+const USAGE = `Usage
+  inferdiff-js doctor <base_url> [--model NAME] [--api-key KEY|$ENV]
+    [--profile quick|full] [--protocol openai|anthropic|gemini] [--only C1,C4,...]
+    [--json] [--out-md FILE] [--out-junit FILE] [--strict] [--no-color]
+  inferdiff-js compare --a-url URL --b-url URL [--a-model NAME] [--b-model NAME]
+    [--json] [--out-md FILE]
+  inferdiff-js --version
+`;
+
+const text = { type: 'string' };
+const flag = { type: 'boolean' };
+const sharedOptions = { json: flag, 'out-md': text, 'no-color': flag, help: flag };
+const doctorOptions = {
+  ...sharedOptions,
+  model: text,
+  'api-key': text,
+  profile: text,
+  protocol: text,
+  only: text,
+  'out-junit': text,
+  strict: flag,
+};
+const compareOptions = {
+  ...sharedOptions,
+  'a-url': text,
+  'b-url': text,
+  'a-model': text,
+  'b-model': text,
+};
+
+const providerKeys = new Map([
+  ['openai', ['OPENAI_API_KEY']],
+  ['anthropic', ['ANTHROPIC_API_KEY']],
+  ['gemini', ['GEMINI_API_KEY', 'GOOGLE_API_KEY']],
+]);
+
+function environmentKey(protocol) {
+  for (const name of ['INFERDIFF_API_KEY', ...(providerKeys.get(protocol) ?? [])]) {
+    if (process.env[name]) return process.env[name];
+  }
+}
+
+function doctorKey(value, protocol) {
+  if (value === undefined) return environmentKey(protocol);
+  const reference = value.match(/^\$(?:([a-z_]\w*)|\{([a-z_]\w*)\})$/i);
+  return reference ? process.env[reference[1] ?? reference[2]] : value;
+}
+
+function usageError(message) {
+  process.stderr.write(`inferdiff-js: ${message}\n${USAGE}`);
+  return 1;
+}
+
+function terminalReport(markdown, noColor) {
+  const text = markdown.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+  if (noColor || !process.stdout.isTTY || process.env.NO_COLOR !== undefined) return text;
+  const colors = { PASS: 32, FAIL: 31, WARN: 33, SKIP: 90 };
+  return text.replace(/\b(PASS|FAIL|WARN|SKIP)\b/g, (status) => `\x1b[${colors[status]}m${status}\x1b[0m`);
+}
+
+async function main([command, ...args]) {
+  if (command === '--version' && args.length === 0) {
+    const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    process.stdout.write(`${manifest.version}\n`);
+    return 0;
+  }
+  if (command === '--help' && args.length === 0) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+
+  const isDoctor = command === 'doctor';
+  if (!isDoctor && command !== 'compare') return usageError('Expected doctor or compare.');
+
+  let values;
+  let positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      args,
+      options: isDoctor ? doctorOptions : compareOptions,
+      allowPositionals: isDoctor,
+    }));
+  } catch {
+    return usageError('Invalid command arguments.');
+  }
+
+  if (values.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (isDoctor && positionals.length !== 1) return usageError('Doctor requires one base URL.');
+  if (!isDoctor && (!values['a-url'] || !values['b-url'])) {
+    return usageError('Compare requires both --a-url and --b-url.');
+  }
+
+  const protocol = values.protocol ?? 'openai';
+  const key = isDoctor ? doctorKey(values['api-key'], protocol) : environmentKey(protocol);
+  if (isDoctor && values['api-key'] !== undefined && !key) {
+    return usageError('The specified API key is empty or the environment variable is unset.');
+  }
+  const keyA = isDoctor ? undefined : (process.env.INFERDIFF_A_API_KEY || key);
+  const keyB = isDoctor ? undefined : (process.env.INFERDIFF_B_API_KEY || key);
+  const { doctorEndpoint, compareEndpoints, toMarkdown, toJUnitXml } = await import('../src/index.mjs');
+  const { createRedactor, InferdiffError } = await import('../src/redact.mjs');
+  const redact = createRedactor([key, keyA, keyB].filter(Boolean));
+
+  let report;
+  try {
+    report = isDoctor
+      ? await doctorEndpoint({
+        baseUrl: positionals[0],
+        model: values.model,
+        apiKey: key,
+        profile: values.profile,
+        protocol,
+        checks: values.only?.split(',').map((id) => id.trim()),
+      })
+      : await compareEndpoints(
+        { baseUrl: values['a-url'], model: values['a-model'], apiKey: keyA },
+        { baseUrl: values['b-url'], model: values['b-model'], apiKey: keyB },
+      );
+  } catch (error) {
+    const message = error instanceof InferdiffError ? error.message : 'Could not complete the probes.';
+    process.stderr.write(`inferdiff-js: ${redact(message)}\n`);
+    return 1;
+  }
+
+  const markdown = !values.json || values['out-md'] !== undefined ? toMarkdown(report) : undefined;
+  try {
+    if (values['out-md'] !== undefined) await writeFile(values['out-md'], markdown, 'utf8');
+    if (values['out-junit'] !== undefined) await writeFile(values['out-junit'], toJUnitXml(report), 'utf8');
+  } catch {
+    process.stderr.write('inferdiff-js: Could not write the requested report file.\n');
+    return 1;
+  }
+
+  process.stdout.write(values.json ? `${JSON.stringify(report, null, 2)}\n` : terminalReport(markdown, values['no-color']));
+
+  if (report.kind === 'compare') return report.verdict === 'BREACH' ? 2 : 0;
+  if (report.checks.some(({ status, severity }) => status === 'FAIL' && severity === 'P0')) return 2;
+  if (values.strict && report.checks.some(({ status, severity }) => status === 'WARN' && severity === 'P1')) return 3;
+  return 0;
+}
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch {
+  process.stderr.write('inferdiff-js: Could not run the command.\n');
+  process.exitCode = 1;
+}

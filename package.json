@@ -1,0 +1,20 @@
+{
+  "name": "inferdiff-js",
+  "version": "0.1.0",
+  "description": "Verify streaming LLM API contracts from Node.js and CI.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "bin": { "inferdiff-js": "./bin/inferdiff-js.mjs" },
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": ["bin/", "src/", "types/"],
+  "dependencies": {},
+  "scripts": { "test": "node --test tests/*.test.mjs" }
+}
