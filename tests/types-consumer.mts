@@ -1,4 +1,7 @@
-import { doctorEndpoint, toJUnitXml, type CheckId, type CheckName, type Profile } from 'inferdiff-js';
+import {
+  doctorEndpoint, startProxyServer, toJUnitXml,
+  type CheckId, type CheckName, type Profile, type ProxyOptions,
+} from 'inferdiff-js';
 
 const profile: Profile = 'relay';
 const checks = ['C2', 'C8'] as const satisfies readonly CheckId[];
@@ -10,4 +13,15 @@ export const names = {
 
 export async function relayReport(baseUrl: string): Promise<string> {
   return toJUnitXml(await doctorEndpoint({ baseUrl, profile, checks }));
+}
+
+export async function proxyUrl(upstream: string): Promise<URL> {
+  const options = { upstream, host: '127.0.0.1', port: 0, logJsonl: 'events.jsonl' } satisfies ProxyOptions;
+  const proxy = await startProxyServer(options);
+  const { host, port, url } = proxy;
+  const statusUrl = new URL('/_inferdiff/status', url);
+  statusUrl.hostname = host;
+  statusUrl.port = port.toString();
+  await proxy.close();
+  return statusUrl;
 }

@@ -9,6 +9,7 @@ const USAGE = `Usage
     [--json] [--out-md FILE] [--out-junit FILE] [--strict] [--no-color]
   inferdiff-js compare --a-url URL --b-url URL [--a-model NAME] [--b-model NAME]
     [--json] [--out-md FILE]
+  inferdiff-js proxy --upstream URL [--host HOST] [--port PORT] [--log-jsonl FILE]
   inferdiff-js --version
 `;
 
@@ -32,6 +33,12 @@ const compareOptions = {
   'a-model': text,
   'b-model': text,
 };
+const proxyOptions = { upstream: text, host: text, port: text, 'log-jsonl': text, help: flag };
+const commandOptions = new Map([
+  ['doctor', doctorOptions],
+  ['compare', compareOptions],
+  ['proxy', proxyOptions],
+]);
 
 const providerKeys = new Map([
   ['openai', ['OPENAI_API_KEY']],
@@ -63,6 +70,38 @@ function terminalReport(markdown, noColor) {
   return text.replace(/\b(PASS|FAIL|WARN|SKIP)\b/g, (status) => `\x1b[${colors[status]}m${status}\x1b[0m`);
 }
 
+async function runProxy(values) {
+  if (!values.upstream) return usageError('Proxy requires --upstream.');
+  const port = values.port === undefined ? undefined : Number(values.port);
+  if (port !== undefined && (!/^\d+$/.test(values.port) || port > 65535)) {
+    return usageError('Proxy port must be a whole number from 0 to 65535.');
+  }
+
+  let proxy;
+  try {
+    const { startProxyServer } = await import('../src/index.mjs');
+    proxy = await startProxyServer({ upstream: values.upstream, host: values.host, port, logJsonl: values['log-jsonl'] });
+  } catch {
+    process.stderr.write('inferdiff-js: Could not start the proxy.\n');
+    return 1;
+  }
+
+  const shutdown = async () => {
+    process.off('SIGINT', shutdown);
+    process.off('SIGTERM', shutdown);
+    try {
+      await proxy.close();
+    } catch {
+      process.stderr.write('inferdiff-js: Could not shut down the proxy.\n');
+      process.exitCode = 1;
+    }
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  process.stdout.write(`inferdiff-js proxy listening on ${proxy.url}\n`);
+  return 0;
+}
+
 async function main([command, ...args]) {
   if (command === '--version' && args.length === 0) {
     const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -74,15 +113,16 @@ async function main([command, ...args]) {
     return 0;
   }
 
+  const options = commandOptions.get(command);
+  if (!options) return usageError('Expected doctor, compare, or proxy.');
   const isDoctor = command === 'doctor';
-  if (!isDoctor && command !== 'compare') return usageError('Expected doctor or compare.');
 
   let values;
   let positionals;
   try {
     ({ values, positionals } = parseArgs({
       args,
-      options: isDoctor ? doctorOptions : compareOptions,
+      options,
       allowPositionals: isDoctor,
     }));
   } catch {
@@ -93,6 +133,7 @@ async function main([command, ...args]) {
     process.stdout.write(USAGE);
     return 0;
   }
+  if (command === 'proxy') return runProxy(values);
   if (isDoctor && positionals.length !== 1) return usageError('Doctor requires one base URL.');
   if (!isDoctor && (!values['a-url'] || !values['b-url'])) {
     return usageError('Compare requires both --a-url and --b-url.');

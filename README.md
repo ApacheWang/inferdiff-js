@@ -39,6 +39,40 @@ Reports redact supplied credentials and recognized key or authorization fields. 
 | `2` | P0 contract breach / P0 协议违约 |
 | `3` | P1 warning with `doctor --strict` / 严格模式下的 P1 警告 |
 
+## Live SSE proxy / 实时 SSE 代理
+
+Start the proxy, then point your SDK at `http://127.0.0.1:8787/v1` and keep its usual API key configuration. The proxy forwards the credentials to the configured upstream.
+
+启动代理后，将 SDK 的基础 URL 改为 `http://127.0.0.1:8787/v1`，保留原有的 API 密钥配置。代理会将凭据转发给指定的上游服务。
+
+```sh
+npx inferdiff-js proxy --upstream https://api.openai.com --log-jsonl events.jsonl
+curl http://127.0.0.1:8787/_inferdiff/status
+```
+
+- Set `baseURL` on the OpenAI JS SDK client or use `OPENAI_BASE_URL`. [OpenAI JS SDK configuration](https://github.com/openai/openai-node/blob/main/docs/configuration.md)
+- Set `baseURL` in Vercel AI SDK's `createOpenAI({ baseURL })`. [Vercel AI SDK OpenAI provider](https://ai-sdk.dev/providers/ai-sdk-providers/openai)
+- Set `configuration.baseURL` in LangChain.js `ChatOpenAI`. [LangChain.js reference](https://reference.langchain.com/javascript/langchain-openai/ChatOpenAI)
+
+The proxy defaults to `127.0.0.1:8787` and accepts `--host` and `--port` overrides. For another provider or relay, change `--upstream` and use the corresponding API path in your SDK. The proxy appends the incoming path to any upstream path prefix. Node apps can also call `startProxyServer({ upstream, port })` and use the returned `url` and `close()`.
+
+代理默认监听 `127.0.0.1:8787`，可用 `--host` 和 `--port` 修改。切换服务商或网关时，修改 `--upstream`，并在 SDK 中使用相应的 API 路径。代理会将请求路径拼接到上游路径前缀。Node 应用也可调用 `startProxyServer({ upstream, port })`，使用返回的 `url` 和 `close()`。
+
+The proxy forwards SSE chunks as they arrive. `/_inferdiff/status` shows aggregate counters and the last 100 request summaries, including the redacted route, HTTP status, dialect, time to first generated delta, total time, frame count, and findings. `--log-jsonl` optionally appends a summary when each request ends. Summaries exclude credentials, query strings, and stream payloads.
+
+代理收到 SSE 数据块后立即转发。`/_inferdiff/status` 提供汇总计数和最近 100 条请求摘要，包含脱敏路由、HTTP 状态、协议类型、首个生成片段延迟、总耗时、帧数和异常项。可用 `--log-jsonl` 在每次请求结束后将摘要追加到文件。摘要中不含凭据、查询字符串或流式响应内容。
+
+The proxy requests uncompressed upstream SSE for inspection and passes through any encoded response unchanged. Inspection caps each frame and the accumulated tool arguments at 512 Ki UTF-16 code units each, with up to 128 tracked tool calls per request.
+
+代理向上游请求未压缩的 SSE 以便检查。若上游仍返回经过编码的响应，代理会原样转发。检查时，单帧和累计工具参数各以 512 Ki 个 UTF-16 代码单元为上限，每个请求最多跟踪 128 次工具调用。
+
+| Finding | What it detects / 检测内容 |
+| --- | --- |
+| `D1` · P0 | Malformed tool arguments reported as a successful completion / 工具参数损坏却报告正常完成 |
+| `D2` · P1 | Unicode replacement character (`U+FFFD`) / Unicode 替换字符（`U+FFFD`） |
+| `D3` · P1 | Parallel tool calls sharing an index / 并行工具调用索引冲突 |
+| `D4` · P1 | Missing trailing Chat Completions usage when `stream_options.include_usage` is `true` / Chat Completions 请求了流末用量，但上游未返回用量块 |
+
 ## SDK and CI / SDK 与持续集成
 
 Install with `npm install --save-dev inferdiff-js`. Run your contract test in a server-side Node environment where the relay URL and API key are available.

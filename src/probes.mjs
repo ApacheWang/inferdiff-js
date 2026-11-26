@@ -534,7 +534,7 @@ function nonEmptyText(parts) {
   return parts.filter((part) => typeof part === 'string').join('');
 }
 
-function frameText({ kind, data }) {
+export function frameText({ kind, data }) {
   if (!data) return '';
   if (Array.isArray(data.choices)) {
     return data.choices.map((choice) => {

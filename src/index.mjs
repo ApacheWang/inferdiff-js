@@ -4,6 +4,7 @@ import {
 import { createRedactor, InferdiffError, isCredentialName } from './redact.mjs';
 
 export { toMarkdown, toJUnitXml } from './exporters.mjs';
+export { startProxyServer } from './proxy.mjs';
 
 const DEFAULT_MODELS = {
   openai: 'gpt-4o-mini',

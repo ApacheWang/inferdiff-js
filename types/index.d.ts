@@ -131,6 +131,28 @@ export interface CompareReport {
 
 export type Report = DoctorReport | AuditReport | CompareReport;
 
+export interface ProxyOptions {
+  /** Absolute HTTP or HTTPS upstream URL. Incoming paths are appended to its path prefix. */
+  upstream: string;
+  /** Local interface to bind. Defaults to 127.0.0.1. */
+  host?: string;
+  /** Local port. Defaults to 8787. Use 0 to bind an available port. */
+  port?: number;
+  /** Optional file to append redacted JSONL request summaries to. */
+  logJsonl?: string;
+}
+
+export interface ProxyServer {
+  readonly url: string;
+  readonly host: string;
+  readonly port: number;
+  /** Stop accepting connections and flush the request summary log. */
+  close(): Promise<void>;
+}
+
+/** Start a live HTTP proxy with passive SSE checks and wait until it is listening. */
+export function startProxyServer(options: ProxyOptions): Promise<ProxyServer>;
+
 /** Make live streaming requests and evaluate the selected contracts. */
 export function doctorEndpoint(options: DoctorOptions): Promise<DoctorReport>;
 
