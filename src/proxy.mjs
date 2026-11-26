@@ -3,12 +3,14 @@ import { open } from 'node:fs/promises';
 import { createServer, request as httpRequest, validateHeaderValue } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
+import { createProxyMetrics } from './proxy-metrics.mjs';
 import { createProxyObserver } from './proxy-observer.mjs';
 import { dashboardCsp, dashboardHtml } from './proxy-ui.mjs';
 import { createRedactor, InferdiffError, isCredentialName } from './redact.mjs';
 
 const UI_PATH = '/_inferdiff';
 const STATUS_PATH = `${UI_PATH}/status`;
+const METRICS_PATH = `${UI_PATH}/metrics`;
 const EVENT_PREFIX = `${UI_PATH}/event/`;
 const CLEAR_PATH = `${UI_PATH}/clear`;
 const HISTORY_LIMIT = 100;
@@ -49,7 +51,7 @@ function proxyOptions(options) {
     throw new InferdiffError('USAGE', 'Proxy options must be an object.');
   }
   const {
-    upstream, host = '127.0.0.1', port = 8787, logJsonl, ui = true,
+    upstream, host = '127.0.0.1', port = 8787, logJsonl, ui = true, metrics = true, metricsToken,
     fallbackUrl, fallbackApiKey, timeoutMs = DEFAULT_TIMEOUT_MS,
   } = options;
   const target = upstreamUrl(upstream, 'Upstream');
@@ -77,7 +79,13 @@ function proxyOptions(options) {
   if (typeof ui !== 'boolean') {
     throw new InferdiffError('USAGE', 'The proxy UI option must be a boolean.');
   }
-  return { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs };
+  if (typeof metrics !== 'boolean') {
+    throw new InferdiffError('USAGE', 'The proxy metrics option must be a boolean.');
+  }
+  if (metricsToken !== undefined && (typeof metricsToken !== 'string' || !/^[A-Za-z0-9._~+\/-]+=*$/.test(metricsToken))) {
+    throw new InferdiffError('USAGE', 'Invalid proxy metrics token.');
+  }
+  return { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs, metrics, metricsToken };
 }
 
 function forwardHeaders(source) {
@@ -232,7 +240,7 @@ function clearOriginAllowed(request) {
   return local !== null && local.href === `${local.origin}/` && origin[0] === local.origin;
 }
 
-function upstreamRequest(request, response, { target, fallback, fallbackApiKey, timeoutMs }, onFailover, finish) {
+function upstreamRequest(request, response, { target, fallback, fallbackApiKey, timeoutMs }, onFailover, finish, metrics) {
   const headers = forwardHeaders(request.headers);
   delete headers.host;
   headers['accept-encoding'] = 'identity';
@@ -251,6 +259,12 @@ function upstreamRequest(request, response, { target, fallback, fallbackApiKey, 
   let failoverUsed = false;
   let ttft = null;
   const started = performance.now();
+
+  function observeTtft(arrival) {
+    if (ttft !== null || !observer?.hasToken) return;
+    ttft = Math.round(arrival - started);
+    metrics?.observeTtft(ttft, observer.dialect, failoverUsed);
+  }
 
   function record() {
     finish({
@@ -349,8 +363,11 @@ function upstreamRequest(request, response, { target, fallback, fallbackApiKey, 
         const type = incoming.headers['content-type'] ?? '';
         const encoding = incoming.headers['content-encoding'] ?? 'identity';
         streaming = /^text\/event-stream(?:\s*;|\s*$)/i.test(type);
-        if (streaming && encoding.toLowerCase() === 'identity') {
-          observer = createProxyObserver(isFallback ? fallbackDialect : primaryDialect, false);
+        if (streaming) {
+          metrics?.streamStarted();
+          if (encoding.toLowerCase() === 'identity') {
+            observer = createProxyObserver(isFallback ? fallbackDialect : primaryDialect, false);
+          }
         }
         response.writeHead(incoming.statusCode, { ...forwardHeaders(incoming.headers), 'x-inferdiff-upstream': role });
         response.flushHeaders();
@@ -362,12 +379,12 @@ function upstreamRequest(request, response, { target, fallback, fallbackApiKey, 
           if (observer) {
             const arrival = performance.now();
             observer.write(chunk);
-            if (ttft === null && observer.hasToken) ttft = Math.round(arrival - started);
+            observeTtft(arrival);
           }
         });
         incoming.once('end', () => {
           observer?.end(inspectUsage?.requested ?? false);
-          if (ttft === null && observer?.hasToken) ttft = Math.round(performance.now() - started);
+          if (ttft === null && observer?.hasToken) observeTtft(performance.now());
           response.end();
         });
       });
@@ -393,7 +410,8 @@ function upstreamRequest(request, response, { target, fallback, fallbackApiKey, 
 }
 
 export async function startProxyServer(options) {
-  const { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs } = proxyOptions(options);
+  const { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs, metrics: enableMetrics, metricsToken } = proxyOptions(options);
+  const metrics = enableMetrics ? createProxyMetrics(metricsToken) : undefined;
   let log;
   if (logJsonl !== undefined) {
     try {
@@ -419,6 +437,20 @@ export async function startProxyServer(options) {
       return;
     }
     const pathName = incoming.pathname;
+    if (pathName === METRICS_PATH) {
+      if (!metrics || request.method !== 'GET') {
+        sendJson(response, 404, { error: 'Not found.' });
+      } else if (!metrics.authorized(request.headersDistinct.authorization)) {
+        response.setHeader('www-authenticate', 'Bearer');
+        sendJson(response, 401, { error: 'Unauthorized.' });
+      } else {
+        response.writeHead(200, {
+          'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+          'cache-control': 'no-store',
+        }).end(metrics.render(counters));
+      }
+      return;
+    }
     const isDashboard = pathName === UI_PATH || pathName === `${UI_PATH}/`;
     const isEvent = pathName.startsWith(EVENT_PREFIX);
     if (isDashboard || isEvent || pathName === CLEAR_PATH || pathName === STATUS_PATH) {
@@ -450,6 +482,7 @@ export async function startProxyServer(options) {
     const path = reportPath(incoming, request.headersDistinct, upstreamSecrets);
     const destinations = { target: endpoint, fallback: fallback && destination(fallback, incoming), fallbackApiKey, timeoutMs };
     upstreamRequest(request, response, destinations, () => { counters.failovers_total++; }, (summary) => {
+      metrics?.recordFinished(summary);
       const event = { id: randomUUID(), path, ...summary };
       events.push(event);
       if (events.length > HISTORY_LIMIT) events.shift();
@@ -466,7 +499,7 @@ export async function startProxyServer(options) {
           process.stderr.write('inferdiff-js: Could not write the proxy JSONL log.\n');
         });
       }
-    });
+    }, metrics);
   });
 
   try {

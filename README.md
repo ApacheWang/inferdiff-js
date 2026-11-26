@@ -39,6 +39,22 @@ Reports redact supplied credentials and recognized key or authorization fields. 
 | `2` | P0 contract breach / P0 协议违约 |
 | `3` | P1 warning with `doctor --strict` / 严格模式下的 P1 警告 |
 
+### Offline status badge / 离线状态徽章
+
+```sh
+npx inferdiff-js doctor http://localhost:3000/v1 --json > summary.json
+npx inferdiff-js badge summary.json --out badge.svg --label 'Relay checks'
+cat summary.json | npx inferdiff-js badge -
+```
+
+`badge` accepts doctor, audit, and comparison reports, or a JSON object with check counts such as `{"pass":8,"warn":1}`. It writes a self-contained SVG under 3 KiB to stdout or `--out`. The badge shows `PASS`, `WARN`, `P0 BREACH`, or `ERROR`. A rendered badge exits with code `0` regardless of status. Invalid JSON and file errors exit with code `1`.
+
+`badge` 接受诊断、审计和对比报告，也接受 `{"pass":8,"warn":1}` 这样的检查计数。它将小于 3 KiB 的独立 SVG 写入标准输出或 `--out` 指定的文件。成功生成徽章时退出码为 `0`，JSON 无效或读写失败时为 `1`。
+
+Use `renderBadgeSvg(summary, { label: 'Relay checks' })` for the same output in Node. Use a short public label. Labels that resemble credentials or URLs fall back to `inferdiff`.
+
+在 Node 中可用 `renderBadgeSvg(summary, { label: 'Relay checks' })` 生成同样的 SVG。请使用简短的公开标签，疑似凭据或网址的标签会改用默认值 `inferdiff`。
+
 ## Live SSE proxy / 实时 SSE 代理
 
 Start the proxy, then point your SDK at `http://127.0.0.1:8787/v1` and keep its usual API key configuration. The proxy forwards the credentials to the configured upstream.
@@ -102,31 +118,77 @@ Both flags accept a literal value or `env:NAME`. With `--fallback-api-key` set, 
 
 `X-Inferdiff-Upstream` 用 `primary` 或 `fallback` 标明所选上游。状态接口提供 `failovers_total`，每条事件都会记录 `failover_used`。仪表板、事件报告、JSONL 日志和代理诊断信息均不包含上游网址或凭据。
 
+### Prometheus metrics / Prometheus 指标
+
+`GET /_inferdiff/metrics` is available by default, including with `--no-ui`. It serves `text/plain; version=0.0.4; charset=utf-8`. Use `--no-metrics` or `metrics: false` to return HTTP 404. [Prometheus text exposition format](https://prometheus.io/docs/instrumenting/exposition_formats/)
+
+`GET /_inferdiff/metrics` 默认开启，关闭仪表板后仍可访问。传入 `--no-metrics` 或 `metrics: false` 后，此路由返回 HTTP 404。
+
+```sh
+npx inferdiff-js proxy --upstream https://api.openai.com --metrics-token env:INFERDIFF_METRICS_TOKEN
+curl -H "Authorization: Bearer $INFERDIFF_METRICS_TOKEN" http://127.0.0.1:8787/_inferdiff/metrics
+```
+
+Set `--metrics-token` to a literal Bearer token or an `env:NAME` reference. With the SDK, pass the resolved token as `metricsToken` to `startProxyServer`. Missing or invalid authorization receives HTTP 401 with `WWW-Authenticate: Bearer`.
+
+`--metrics-token` 接受 Bearer 令牌或 `env:NAME` 环境变量引用。使用 SDK 时，将令牌传给 `startProxyServer` 的 `metricsToken`。缺少令牌或认证失败时，接口返回 HTTP 401 和 `WWW-Authenticate: Bearer`。
+
+| Metric | Measures / 含义 |
+| --- | --- |
+| `inferdiff_proxy_requests_total` | Proxied requests received / 收到的代理请求数 |
+| `inferdiff_proxy_failovers_total` | Fallback attempts started / 发起的备用上游请求数 |
+| `inferdiff_proxy_active_streams` | SSE responses currently open / 当前打开的 SSE 响应数 |
+| `inferdiff_proxy_findings_total` | Findings recorded when SSE responses finish or close / SSE 响应结束或关闭时记录的异常数 |
+| `inferdiff_proxy_ttft_ms` | Time from request arrival to the first generated delta, in milliseconds / 从请求到达到首个生成片段的毫秒数 |
+
+TTFT buckets are cumulative at 50, 100, 250, 500, 1,000, 2,500, 5,000, and `+Inf` milliseconds. TTFT and findings use fixed dialect names and `primary` or `fallback` upstream labels. Findings add detector ID (`D1`–`D4`) and severity (`P0` or `P1`). Series contain no request credentials, model names, or upstream addresses. Clearing the dashboard history preserves the metrics.
+
+TTFT 采用累积桶，边界单位为毫秒。TTFT 和异常指标仅使用预定义的协议名及 `primary`、`fallback` 标签，异常指标还带有检测项和严重程度。指标不包含请求凭据、模型名或上游地址，清除仪表板历史记录也不会重置指标。
+
 ## SDK and CI / SDK 与持续集成
 
 Install with `npm install --save-dev inferdiff-js`. Run your contract test in a server-side Node environment where the relay URL and API key are available.
 
 使用 `npm install --save-dev inferdiff-js` 安装。在能访问网关地址和 API 密钥的服务端 Node 环境中运行测试。
 
-**Vitest**
+The assertion helpers work with `node:test`, Vitest, and Jest in an ESM test suite. Call `assertSseHonest` directly for a capture and `await assertEndpointHonest` for a live endpoint.
+
+在 ESM 测试中，这两个断言函数可用于 `node:test`、Vitest 和 Jest。对于 SSE 记录，直接调用 `assertSseHonest`；对于在线端点，等待 `assertEndpointHonest` 完成。
+
+**Vitest or Jest / Vitest 或 Jest**
 
 ```ts
-import { expect, test } from 'vitest';
-import { doctorEndpoint } from 'inferdiff-js';
+import { test } from 'vitest'; // In Jest, import test from '@jest/globals'.
+import { assertEndpointHonest } from 'inferdiff-js';
+
 test('relay streams correctly', async () => {
-  expect((await doctorEndpoint({ baseUrl: 'http://localhost:3000/v1', apiKey: process.env.OPENAI_API_KEY })).grade).toBe('A+');
+  await assertEndpointHonest('http://localhost:3000/v1', {
+    apiKey: process.env.OPENAI_API_KEY,
+    minGrade: 'A+',
+  });
 });
 ```
 
 **`node:test`**
 
 ```js
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { strictEqual } from 'node:assert';
-import { doctorEndpoint } from 'inferdiff-js';
-test('relay streams correctly', async () =>
-  strictEqual((await doctorEndpoint({ baseUrl: 'http://localhost:3000/v1', apiKey: process.env.OPENAI_API_KEY })).grade, 'A+'));
+import { assertSseHonest } from 'inferdiff-js';
+
+test('capture includes trailing usage', () => {
+  const capture = readFileSync(new URL('./capture.sse', import.meta.url), 'utf8');
+  assertSseHonest(capture, { dialect: 'openai-chat', expectUsage: true });
+});
 ```
+
+Both assertions throw `InferdiffAssertionError` for a P0 breach or P1 warning by default. Set `allowWarnings: true` to permit P1 warnings. `assertEndpointHonest` also enforces `minGrade` (default `A`), even when warnings are allowed. You can pass `model`, `profile`, `protocol`, and `timeoutMs` to configure the live probes. The offline helper auto-detects the dialect unless you supply `openai-chat`, `openai-responses`, `anthropic`, or `gemini`.
+
+默认情况下，遇到 P0 违约或 P1 警告时，两个断言都会抛出 `InferdiffAssertionError`。可设置 `allowWarnings: true` 放行 P1 警告。在线断言始终检查 `minGrade`，默认最低等级为 `A`。离线断言默认自动识别 SSE 协议，也可通过 `dialect` 指定。
+
+Successful assertions return the checked report. On failure, `error.findings` contains the failed and warning checks, and `error.report` contains the redacted report when available. Assertion reports omit provider identities and endpoint URLs.
+
+断言成功时返回检查报告。失败时，`error.findings` 包含失败项和警告项，`error.report` 包含可用的脱敏报告。断言报告不包含上游返回的身份信息或端点网址。
 
 Use `auditSseText(rawSse, { protocol, checks })` to verify an SSE capture without calling an endpoint. Set `expectTruncation: true` for a request designed to hit its token limit, or `expectUsage: true` for a Chat Completions request with `stream_options.include_usage`. Use `compareEndpoints(targetA, targetB)` for contract, model, fingerprint, and TTFT comparisons. Both `toMarkdown(report)` and `toJUnitXml(report)` accept doctor, audit, and comparison reports.
 

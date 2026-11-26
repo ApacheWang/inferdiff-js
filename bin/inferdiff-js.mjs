@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFile, writeFile } from 'node:fs/promises';
+import { text as streamText } from 'node:stream/consumers';
 import { parseArgs } from 'node:util';
 
 const USAGE = `Usage
@@ -9,8 +10,10 @@ const USAGE = `Usage
     [--json] [--out-md FILE] [--out-junit FILE] [--strict] [--no-color]
   inferdiff-js compare --a-url URL --b-url URL [--a-model NAME] [--b-model NAME]
     [--json] [--out-md FILE]
+  inferdiff-js badge <summary.json|-> [--out FILE] [--label TEXT]
   inferdiff-js proxy --upstream URL [--host HOST] [--port PORT] [--log-jsonl FILE]
     [--fallback-url URL|env:NAME] [--fallback-api-key KEY|env:NAME] [--no-ui]
+    [--metrics-token TOKEN|env:NAME] [--no-metrics]
   inferdiff-js --version
 `;
 
@@ -34,13 +37,16 @@ const compareOptions = {
   'a-model': text,
   'b-model': text,
 };
+const badgeOptions = { out: text, label: text, help: flag };
 const proxyOptions = {
   upstream: text, host: text, port: text, 'log-jsonl': text, help: flag,
   'fallback-url': text, 'fallback-api-key': text, 'no-ui': flag,
+  'metrics-token': text, 'no-metrics': flag,
 };
 const commandOptions = new Map([
   ['doctor', doctorOptions],
   ['compare', compareOptions],
+  ['badge', badgeOptions],
   ['proxy', proxyOptions],
 ]);
 
@@ -82,6 +88,33 @@ function terminalReport(markdown, noColor) {
   return text.replace(/\b(PASS|FAIL|WARN|SKIP)\b/g, (status) => `\x1b[${colors[status]}m${status}\x1b[0m`);
 }
 
+async function runBadge(values, positionals) {
+  if (positionals.length !== 1) return usageError('Badge requires one JSON file or - for stdin.');
+  const [input] = positionals;
+  let summary;
+  try {
+    const source = input === '-' ? await streamText(process.stdin) : await readFile(input, 'utf8');
+    summary = JSON.parse(source.replace(/^\uFEFF/, ''));
+  } catch {
+    process.stderr.write('inferdiff-js: Could not read a valid badge JSON summary.\n');
+    return 1;
+  }
+
+  const { renderBadgeSvg } = await import('../src/badge.mjs');
+  const svg = `${renderBadgeSvg(summary, { label: values.label })}\n`;
+  if (values.out === undefined) {
+    process.stdout.write(svg);
+  } else {
+    try {
+      await writeFile(values.out, svg, 'utf8');
+    } catch {
+      process.stderr.write('inferdiff-js: Could not write the requested badge file.\n');
+      return 1;
+    }
+  }
+  return 0;
+}
+
 async function runProxy(values) {
   if (!values.upstream) return usageError('Proxy requires --upstream.');
   const port = values.port === undefined ? undefined : Number(values.port);
@@ -90,6 +123,7 @@ async function runProxy(values) {
   }
   const fallbackUrl = proxyValue(values['fallback-url']);
   const fallbackApiKey = proxyValue(values['fallback-api-key']);
+  const metricsToken = proxyValue(values['metrics-token']);
   if (values['fallback-url'] !== undefined && fallbackUrl === undefined) {
     return usageError('The fallback URL is empty or its environment variable is unavailable.');
   }
@@ -99,13 +133,16 @@ async function runProxy(values) {
   if (fallbackApiKey !== undefined && fallbackUrl === undefined) {
     return usageError('--fallback-api-key requires --fallback-url.');
   }
+  if (values['metrics-token'] !== undefined && metricsToken === undefined) {
+    return usageError('The metrics token is empty or its environment variable is unavailable.');
+  }
 
   let proxy;
   try {
     const { startProxyServer } = await import('../src/index.mjs');
     proxy = await startProxyServer({
       upstream: values.upstream, host: values.host, port, logJsonl: values['log-jsonl'],
-      fallbackUrl, fallbackApiKey, ui: !values['no-ui'],
+      fallbackUrl, fallbackApiKey, ui: !values['no-ui'], metrics: !values['no-metrics'], metricsToken,
     });
   } catch {
     process.stderr.write('inferdiff-js: Could not start the proxy.\n');
@@ -140,7 +177,7 @@ async function main([command, ...args]) {
   }
 
   const options = commandOptions.get(command);
-  if (!options) return usageError('Expected doctor, compare, or proxy.');
+  if (!options) return usageError('Expected doctor, compare, badge, or proxy.');
   const isDoctor = command === 'doctor';
 
   let values;
@@ -149,7 +186,7 @@ async function main([command, ...args]) {
     ({ values, positionals } = parseArgs({
       args,
       options,
-      allowPositionals: isDoctor,
+      allowPositionals: isDoctor || command === 'badge',
     }));
   } catch {
     return usageError('Invalid command arguments.');
@@ -160,6 +197,7 @@ async function main([command, ...args]) {
     return 0;
   }
   if (command === 'proxy') return runProxy(values);
+  if (command === 'badge') return runBadge(values, positionals);
   if (isDoctor && positionals.length !== 1) return usageError('Doctor requires one base URL.');
   if (!isDoctor && (!values['a-url'] || !values['b-url'])) {
     return usageError('Compare requires both --a-url and --b-url.');

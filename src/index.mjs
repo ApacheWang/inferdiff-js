@@ -5,6 +5,8 @@ import { createRedactor, InferdiffError, isCredentialName } from './redact.mjs';
 
 export { toMarkdown, toJUnitXml } from './exporters.mjs';
 export { startProxyServer } from './proxy.mjs';
+export { assertEndpointHonest, assertSseHonest, InferdiffAssertionError } from './testing.mjs';
+export { renderBadgeSvg } from './badge.mjs';
 
 const DEFAULT_MODELS = {
   openai: 'gpt-4o-mini',
@@ -175,8 +177,13 @@ export function auditSseText(rawSse, options = {}) {
   if (options.expectUsage !== undefined && typeof options.expectUsage !== 'boolean') {
     throw usage('expectUsage must be a boolean.');
   }
+  const { dialect } = options;
+  if (dialect !== undefined && ((dialect !== 'chat' && dialect !== 'responses')
+    || (protocol !== undefined && protocol !== 'openai'))) {
+    throw usage('The Chat Completions and Responses dialects require the OpenAI protocol.');
+  }
   const stream = parseSse(rawSse);
-  const detected = detectRoute(stream);
+  const detected = dialect ?? detectRoute(stream);
   const family = protocol ?? ROUTE_PROTOCOL[detected] ?? 'openai';
   const route = family === 'openai' ? (detected === 'responses' ? 'responses' : 'chat') : family;
   const expectedChecks = checks ?? defaultChecks(family, profile).filter(id => checkTargets(id).includes(route));

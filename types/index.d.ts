@@ -37,6 +37,8 @@ export interface DoctorOptions extends CompareOptions {
 export interface AuditOptions {
   /** Defaults to auto-detection from the supplied SSE events. */
   protocol?: Protocol;
+  /** Override auto-detection for the two OpenAI wire dialects. */
+  dialect?: 'chat' | 'responses';
   profile?: Profile;
   checks?: readonly CheckId[];
   /** Enable when the capture came from a request intended to exhaust its output budget. */
@@ -131,6 +133,51 @@ export interface CompareReport {
 
 export type Report = DoctorReport | AuditReport | CompareReport;
 
+export type SseDialect = Protocol | 'chat' | 'responses' | 'openai-chat' | 'openai-responses';
+
+export interface SseAssertionOptions {
+  /** Defaults to auto-detection from the supplied SSE events. */
+  dialect?: SseDialect;
+  /** Enable when the capture came from a Chat Completions request with include_usage. */
+  expectUsage?: boolean;
+  /** Permit P1 warnings. Defaults to false. */
+  allowWarnings?: boolean;
+}
+
+export interface EndpointAssertionOptions extends Omit<DoctorOptions, 'baseUrl' | 'checks'> {
+  /** Minimum acceptable grade. Defaults to 'A'. P0 breaches always throw. */
+  minGrade?: Grade;
+  /** Permit P1 warnings if the grade meets minGrade. Defaults to false. */
+  allowWarnings?: boolean;
+}
+
+export interface AssertionReport<Kind extends 'audit' | 'doctor' = 'audit' | 'doctor'> extends ReportFields {
+  kind: Kind;
+  target: Pick<ReportTarget, 'protocol'>;
+  observations: Pick<Observations, 'ttftMs'>;
+}
+
+export class InferdiffAssertionError extends Error {
+  constructor();
+  /** Redacted report, or null when the audit or probes could not run. */
+  readonly report: AssertionReport | null;
+  /** Failed or warning checks from the report. */
+  readonly findings: readonly CheckResult[];
+}
+
+export type BadgeStatus = 'PASS' | 'WARN' | 'P0 BREACH' | 'FAIL' | 'ERROR';
+export type BadgeSummary = Report
+  | Partial<CheckSummary>
+  | { summary: Partial<CheckSummary>; grade?: Grade }
+  | { grade: Grade }
+  | { status: BadgeStatus }
+  | { verdict: CompareVerdict };
+
+export interface BadgeOptions {
+  /** Short public label. Defaults to 'inferdiff'. */
+  label?: string;
+}
+
 export interface ProxyOptions {
   /** Absolute HTTP or HTTPS upstream URL. Incoming paths are appended to its path prefix. */
   upstream: string;
@@ -148,6 +195,10 @@ export interface ProxyOptions {
   logJsonl?: string;
   /** Serve the browser dashboard and its event endpoints. Defaults to true. */
   ui?: boolean;
+  /** Serve Prometheus metrics at /_inferdiff/metrics. Defaults to true. */
+  metrics?: boolean;
+  /** Require this Bearer token for metrics scrapes. */
+  metricsToken?: string;
 }
 
 export interface ProxyServer {
@@ -173,6 +224,15 @@ export function compareEndpoints(
 
 /** Evaluate a captured SSE transcript without any network calls. */
 export function auditSseText(rawSse: string, options?: AuditOptions): AuditReport;
+
+/** Assert the contracts of a captured SSE transcript without making network calls. */
+export function assertSseHonest(rawSse: string, options?: SseAssertionOptions): AssertionReport<'audit'>;
+
+/** Probe a live endpoint and assert its streaming contracts and minimum grade. */
+export function assertEndpointHonest(baseUrl: string, options?: EndpointAssertionOptions): Promise<AssertionReport<'doctor'>>;
+
+/** Render an offline, self-contained SVG status badge. */
+export function renderBadgeSvg(summary: BadgeSummary, options?: BadgeOptions): string;
 
 /** Render a report as Markdown. */
 export function toMarkdown(report: Report): string;
