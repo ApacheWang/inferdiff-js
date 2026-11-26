@@ -27,8 +27,8 @@ function checkOptions(options) {
   if (protocol !== undefined && (typeof protocol !== 'string' || !Object.hasOwn(DEFAULT_MODELS, protocol))) {
     throw usage('Protocol must be openai, anthropic, or gemini.');
   }
-  if (profile !== 'quick' && profile !== 'full') {
-    throw usage('Profile must be quick or full.');
+  if (profile !== 'quick' && profile !== 'relay' && profile !== 'full') {
+    throw usage('Profile must be quick, relay, or full.');
   }
   if (checks !== undefined && (!Array.isArray(checks) || checks.length === 0
     || [...checks].some(id => typeof id !== 'string' || !Object.hasOwn(CHECKS, id)))) {
@@ -69,8 +69,9 @@ function normalizeTarget(options) {
   return { baseUrl: url.href, reportUrl: reportUrl.href, model, apiKey, timeoutMs, protocol, profile, checks, secrets };
 }
 
-function defaultChecks(protocol) {
-  return Object.keys(CHECKS).filter(id => checkTargets(id).some(route => ROUTE_PROTOCOL[route] === protocol));
+function defaultChecks(protocol, profile) {
+  return Object.keys(CHECKS).filter(id => (profile !== 'quick' || (id !== 'C2' && id !== 'C8'))
+    && checkTargets(id).some(route => ROUTE_PROTOCOL[route] === protocol));
 }
 
 function checked(id, decision) {
@@ -120,7 +121,7 @@ function safeError(error, timeoutMs) {
 async function runDoctor(config, redact, samples) {
   const checks = [];
   const observed = {};
-  for (const id of config.checks ?? defaultChecks(config.protocol)) {
+  for (const id of config.checks ?? defaultChecks(config.protocol, config.profile)) {
     const routes = checkTargets(id).filter(route => ROUTE_PROTOCOL[route] === config.protocol);
     if (routes.length === 0) {
       checks.push(checked(id, skip('Check does not apply to this protocol.')));
@@ -129,8 +130,11 @@ async function runDoctor(config, redact, samples) {
     const parts = [];
     for (const route of routes) {
       let stream;
+      let repeat;
       try {
-        stream = await readProbe(buildProbe(id, route, config), config.timeoutMs, UNSUPPORTED_HTTP[route]);
+        const request = buildProbe(id, route, config);
+        stream = await readProbe(request, config.timeoutMs, UNSUPPORTED_HTTP[route]);
+        if (id === 'C8') repeat = await readProbe(request, config.timeoutMs, UNSUPPORTED_HTTP[route]);
       } catch (error) {
         throw safeError(error, config.timeoutMs);
       }
@@ -145,7 +149,7 @@ async function runDoctor(config, redact, samples) {
       if (current.ttftMs !== undefined && (id === 'C7' || observed.ttftMs === undefined)) {
         observed.ttftMs = current.ttftMs;
       }
-      parts.push({ route, decision: evaluateCheck(id, route, stream) });
+      parts.push({ route, decision: evaluateCheck(id, route, stream, { repeat }) });
     }
     checks.push(checked(id, combinedCheck(parts)));
   }
@@ -174,7 +178,7 @@ export function auditSseText(rawSse, options = {}) {
   const detected = detectRoute(stream);
   const family = protocol ?? ROUTE_PROTOCOL[detected] ?? 'openai';
   const route = family === 'openai' ? (detected === 'responses' ? 'responses' : 'chat') : family;
-  const expectedChecks = checks ?? defaultChecks(family).filter(id => checkTargets(id).includes(route));
+  const expectedChecks = checks ?? defaultChecks(family, profile).filter(id => checkTargets(id).includes(route));
   const results = expectedChecks.map(id => checked(id, checkTargets(id).includes(route)
     ? evaluateCheck(id, route, stream, {
       offline: true,

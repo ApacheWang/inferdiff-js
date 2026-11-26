@@ -1,9 +1,11 @@
 export const CHECKS = {
   C1: { name: 'TOOL_CALL_BUDGET_CLIP', severity: 'P0' },
+  C2: { name: 'REASONING_STARVATION', severity: 'P0' },
   C4: { name: 'STREAM_INCLUDE_USAGE_CONTRACT', severity: 'P1' },
   C5: { name: 'INITIAL_ROLE_AND_TOOL_INDEX', severity: 'P0' },
   C6: { name: 'UTF8_MULTIBYTE_INTEGRITY', severity: 'P0' },
   C7: { name: 'FAKE_STREAMING_BUFFER', severity: 'P1' },
+  C8: { name: 'MODEL_SWAP_DRIFT', severity: 'P0' },
   C9: { name: 'ANTHROPIC_STREAM_CONTRACT', severity: 'P0' },
   C10: { name: 'GEMINI_STREAM_CONTRACT', severity: 'P0' },
 };
@@ -21,6 +23,7 @@ const PAYLOAD_TOOL = 'record_payload';
 const LONG_PAYLOAD = 'abcdefghij-klmnopqrst-uvwxyz-0123456789 '.repeat(15).trim();
 const PAYLOAD_PROMPT = `Call the record_payload tool with the following entire string as its payload, including every repeated segment: ${LONG_PAYLOAD}`;
 const LONG_TEXT_PROMPT = 'Write a numbered list of 100 distinct sentences about woodworking. Include at least eight words in each sentence and start the list immediately.';
+const REASONING_BUDGET = 32;
 
 function toolDefinition(name) {
   return {
@@ -67,6 +70,13 @@ function chatProbe(id, model, profile) {
         tools: [{ type: 'function', function: toolDefinition(PAYLOAD_TOOL) }],
         tool_choice: { type: 'function', function: { name: PAYLOAD_TOOL } },
       };
+    case 'C2':
+      return {
+        ...body,
+        messages: userMessage('Reply with digits 42 only.'),
+        [budgetField]: REASONING_BUDGET,
+        stream_options: { include_usage: true },
+      };
     case 'C4':
       return {
         ...body,
@@ -91,6 +101,14 @@ function chatProbe(id, model, profile) {
       };
     case 'C7':
       return { ...body, messages: userMessage(LONG_TEXT_PROMPT), [budgetField]: profile === 'full' ? 512 : 384 };
+    case 'C8':
+      return {
+        ...body,
+        messages: userMessage('Reply with the single word READY.'),
+        [budgetField]: 32,
+        seed: 42,
+        temperature: 0,
+      };
     default: throw new TypeError('Unknown Chat Completions check.');
   }
 }
@@ -301,6 +319,19 @@ function chatChoices(frames) {
   return frames.flatMap(({ data }) => list(data?.choices).filter((choice) => object(choice) && (choice.index ?? 0) === 0));
 }
 
+function chatFinishes(choices) {
+  return choices.map(({ finish_reason }) => finish_reason).filter((reason) => reason != null);
+}
+
+function hasTerminalDone(frames) {
+  return frames.at(-1)?.done && !frames.slice(0, -1).some(({ done }) => done);
+}
+
+function chatFinish(frames, choices = chatChoices(frames)) {
+  const finishes = chatFinishes(choices);
+  if (finishes.length === 1 && typeof finishes[0] === 'string' && hasTerminalDone(frames)) return finishes[0];
+}
+
 function validArguments(value) {
   if (typeof value !== 'string') return false;
   try {
@@ -321,11 +352,11 @@ function checkChatBudget({ frames }, expectTruncation) {
     }
   }
 
-  const finishes = choices.map(({ finish_reason }) => finish_reason).filter((reason) => reason != null);
+  const finishes = chatFinishes(choices);
   if (!expectTruncation && args.size === 0 && !finishes.includes('length')) {
     return skip('The capture did not exercise a truncated stream or a tool call.');
   }
-  if (finishes.length !== 1 || !frames.at(-1)?.done || frames.slice(0, -1).some(({ done }) => done)) {
+  if (finishes.length !== 1 || !hasTerminalDone(frames)) {
     return fail('Chat Completions did not send one finish reason followed by a terminal [DONE].');
   }
   if (finishes[0] === 'length') return pass('Chat Completions reported its output limit as finish_reason=length.');
@@ -334,6 +365,36 @@ function checkChatBudget({ frames }, expectTruncation) {
   }
   if (expectTruncation) return fail('Chat Completions did not report the expected output limit as finish_reason=length.');
   return pass('Chat Completions completed its streamed tool arguments as JSON objects.');
+}
+
+function checkReasoningStarvation({ frames }) {
+  const choices = chatChoices(frames);
+  const finish = chatFinish(frames, choices);
+  if (!finish) {
+    return fail('Chat Completions did not send one finish reason followed by a terminal [DONE].');
+  }
+  const content = nonEmptyText(choices.map(({ delta }) => delta?.content));
+  const visible = content.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '');
+  const refusal = nonEmptyText(choices.map(({ delta }) => delta?.refusal));
+  if (visible.trim() || refusal.trim()) return pass('Chat Completions returned visible content within the reasoning probe.');
+
+  const usage = frames.findLast(({ data }) => object(data?.usage))?.data.usage;
+  const completionTokens = usage?.completion_tokens;
+  const reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens ?? usage?.reasoning_tokens;
+  const hasReasoning = (tokenCount(reasoningTokens) && reasoningTokens > 0)
+    || visible !== content
+    || choices.some(({ delta }) => nonEmptyText([delta?.reasoning_content, delta?.reasoning]).trim());
+  const spentBudget = tokenCount(completionTokens) && completionTokens > 0;
+  if (finish === 'length' && (hasReasoning || (spentBudget && completionTokens >= REASONING_BUDGET / 2))) {
+    return pass('Chat Completions reported an honest reasoning cutoff with finish_reason=length.');
+  }
+  if (hasReasoning || spentBudget || finish === 'stop') {
+    if (finish === 'stop' && hasReasoning) {
+      return fail('Chat Completions emitted reasoning without visible content but reported finish_reason=stop.');
+    }
+    return fail('Chat Completions returned empty visible content without a credible token-limit cutoff.');
+  }
+  return { ...warn('Chat Completions returned empty visible content without evidence of budget exhaustion.'), severity: 'P1' };
 }
 
 function collectResponseTools(frames, output) {
@@ -631,23 +692,58 @@ function checkGemini({ frames }, expectTruncation) {
   return pass('Gemini supplied a terminal finishReason and consistent usageMetadata.', { promptTokens: prompt, completionTokens: candidates, totalTokens: total });
 }
 
-export function evaluateCheck(id, route, evidence, { offline = false, expectTruncation = !offline, expectUsage = !offline } = {}) {
-  if (evidence.httpStatus !== undefined) return skip(`Endpoint does not expose this route (HTTP ${evidence.httpStatus}).`);
-  if (id === 'C6' && evidence.replacementChars > 0) return checkUtf8(evidence, offline);
-  const invalid = CHECKS[id].severity === 'P1' ? warn : fail;
-  if (evidence.wrongContentType) return invalid('Endpoint returned a content type other than text/event-stream.');
-  if (evidence.invalidFrames > 0) return invalid('The stream contains malformed SSE JSON or conflicting event types.');
+function invalidSse(evidence) {
+  if (evidence.wrongContentType) return 'Endpoint returned a content type other than text/event-stream.';
+  if (evidence.invalidFrames > 0) return 'The stream contains malformed SSE JSON or conflicting event types.';
   if (evidence.frames.some(({ kind, data }) => kind === 'error' || data?.error != null)) {
-    return invalid('The endpoint emitted an error event during streaming.');
+    return 'The endpoint emitted an error event during streaming.';
   }
-  if (!evidence.frames.some(({ data }) => data)) return invalid('The stream contained no JSON SSE events.');
+  if (!evidence.frames.some(({ data }) => data)) return 'The stream contained no JSON SSE events.';
+}
+
+function checkModelDrift(first, second) {
+  if (!chatFinish(first.frames) || !chatFinish(second.frames)) {
+    return fail('A seeded Chat Completions sample did not send one finish reason followed by a terminal [DONE].');
+  }
+  const a = observations(first);
+  const b = observations(second);
+  const modelComparable = a.model !== undefined && b.model !== undefined;
+  const fingerprintComparable = a.fingerprint !== undefined && b.fingerprint !== undefined;
+  const fingerprintChanged = fingerprintComparable && a.fingerprint !== b.fingerprint;
+  if (modelComparable && a.model !== b.model) {
+    return fail(fingerprintChanged
+      ? 'Reported model and system_fingerprint changed across identical seeded requests.'
+      : 'Reported model changed across identical seeded requests.');
+  }
+  if (fingerprintChanged) {
+    return { ...warn('Reported system_fingerprint changed across identical seeded requests.'), severity: 'P1' };
+  }
+  if (!modelComparable && !fingerprintComparable) {
+    return skip('Neither model nor system_fingerprint was reported in both samples.');
+  }
+  const identity = modelComparable && fingerprintComparable
+    ? 'model and system_fingerprint'
+    : modelComparable ? 'model' : 'system_fingerprint';
+  return pass(`Reported ${identity} remained stable across identical seeded requests.`);
+}
+
+export function evaluateCheck(id, route, evidence, {
+  offline = false, expectTruncation = !offline, expectUsage = !offline, repeat,
+} = {}) {
+  if (evidence.httpStatus !== undefined) return skip(`Endpoint does not expose this route (HTTP ${evidence.httpStatus}).`);
+  if (id === 'C8' && offline) return skip('Model and fingerprint drift requires two live samples.');
+  if (id === 'C6' && evidence.replacementChars > 0) return checkUtf8(evidence, offline);
+  const invalid = invalidSse(evidence) ?? (repeat && invalidSse(repeat));
+  if (invalid) return CHECKS[id].severity === 'P1' ? warn(invalid) : fail(invalid);
 
   switch (id) {
     case 'C1': return route === 'responses' ? checkResponsesBudget(evidence, expectTruncation) : checkChatBudget(evidence, expectTruncation);
+    case 'C2': return checkReasoningStarvation(evidence);
     case 'C4': return checkUsage(evidence, expectUsage);
     case 'C5': return checkRoleAndToolIndex(evidence, !offline);
     case 'C6': return checkUtf8(evidence, offline);
     case 'C7': return checkBuffering(evidence);
+    case 'C8': return checkModelDrift(evidence, repeat);
     case 'C9': return checkAnthropic(evidence, expectTruncation);
     case 'C10': return checkGemini(evidence, expectTruncation);
   }

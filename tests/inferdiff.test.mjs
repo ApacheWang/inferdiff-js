@@ -51,7 +51,7 @@ function responseStream(lying = false, providerModel = model) {
   ]);
 }
 
-function chatFrames({ deltas, finish = 'stop', usage, providerModel = model, providerFingerprint = fingerprint }) {
+function chatFrames({ deltas, finish = 'stop', usage, providerModel = model, providerFingerprint = fingerprint, incomplete = false }) {
   function chunk(delta, reason) {
     return {
       id: 'chatcmpl_1',
@@ -65,6 +65,7 @@ function chatFrames({ deltas, finish = 'stop', usage, providerModel = model, pro
   }
   const chunks = [{ role: 'assistant', content: '' }, ...deltas]
     .map((delta) => frame(chunk(delta, null)));
+  if (incomplete) return chunks;
   chunks.push(frame(chunk({}, finish)));
   if (usage) {
     chunks.push(frame({ ...chunk({}, null), choices: [], usage }));
@@ -93,13 +94,14 @@ function geminiStream(finishReason = 'MAX_TOKENS', usageMetadata = { promptToken
 
 async function endpoint(t, options = {}) {
   const requests = [];
+  let seededRequests = 0;
   async function serve(request, response) {
     const url = new URL(request.url, 'http://localhost');
     request.setEncoding('utf8');
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
-    requests.push({ url, body, headers: request.headers, method: request.method });
+    requests.push({ url, raw, body, headers: request.headers, method: request.method });
     if (options.httpStatus) {
       response.writeHead(options.httpStatus, { 'content-type': 'text/plain' });
       response.end(embeddedCredentials);
@@ -123,6 +125,16 @@ async function endpoint(t, options = {}) {
       response.end(geminiStream(options.geminiFinish));
     } else if (!url.pathname.endsWith('/v1/chat/completions')) {
       response.writeHead(404).end();
+    } else if (body.messages?.[0]?.content === 'Reply with digits 42 only.') {
+      response.end(chatFrames({
+        ...identity,
+        deltas: options.reasoningDeltas ?? [{ reasoning_content: 'Private reasoning.' }, { content: '42' }],
+        finish: options.reasoningFinish,
+        usage: options.reasoningUsage,
+      }).join(''));
+    } else if (body.seed === 42) {
+      const pair = options.seededIdentities ?? [identity, identity];
+      response.end(chatFrames({ ...pair[seededRequests++ % 2], deltas: [{ content: 'READY' }] }).join(''));
     } else if (body.stream_options?.include_usage) {
       response.end(chatFrames({
         ...identity,
@@ -229,8 +241,8 @@ test('an honest OpenAI endpoint passes all checks and its CLI exits 0', async (t
   const { baseUrl, requests } = await endpoint(t);
   const report = await doctorEndpoint({ baseUrl: baseUrl + '/relay/v1', model, apiKey: requestedKey, profile: 'full' });
   assert.equal(report.grade, 'A+');
-  assert.deepEqual(report.summary, { pass: 5, fail: 0, warn: 0, skip: 0 });
-  for (const id of ['C1', 'C4', 'C5', 'C6', 'C7']) assert.equal(check(report, id).status, 'PASS');
+  assert.deepEqual(report.summary, { pass: 7, fail: 0, warn: 0, skip: 0 });
+  for (const id of ['C1', 'C2', 'C4', 'C5', 'C6', 'C7', 'C8']) assert.equal(check(report, id).status, 'PASS');
   assert.equal(report.observations.model, model);
   assert.equal(report.observations.fingerprint, fingerprint);
   assert.ok(report.observations.ttftMs > 0);
@@ -249,11 +261,142 @@ test('an honest OpenAI endpoint passes all checks and its CLI exits 0', async (t
   const result = await runCli(['doctor', baseUrl, '--model', model, '--api-key', '$INFERDIFF_TEST_KEY', '--json'], { INFERDIFF_TEST_KEY: requestedKey });
   assertRedacted(result.stdout, result.stderr);
   assert.equal(result.code, 0);
-  assert.equal(json(result.stdout).grade, 'A+');
+  const quick = json(result.stdout);
+  assert.equal(quick.grade, 'A+');
+  assert.deepEqual(quick.checks.map(({ id }) => id), ['C1', 'C4', 'C5', 'C6', 'C7']);
   const budget = (entries) => Math.max(...entries.map(({ body }) => body.max_tokens ?? 0));
   const cliRequests = requests.slice(previousRequests);
   assert.ok(cliRequests.every(({ headers }) => headers.authorization === 'Bearer ' + requestedKey), 'the CLI must resolve the named environment credential');
   assert.ok(budget(requests.slice(0, previousRequests)) > budget(cliRequests));
+});
+
+test('C2 accepts visible content and honest budget exhaustion', async (t) => {
+  const { doctorEndpoint } = await api();
+  for (const options of [
+    {},
+    { reasoningDeltas: [{ refusal: 'I cannot answer.' }] },
+    { reasoningDeltas: [{ reasoning_content: 'Private reasoning.' }], reasoningFinish: 'length' },
+    { reasoningDeltas: [], reasoningFinish: 'length', reasoningUsage: { completion_tokens: 32 } },
+  ]) {
+    const { baseUrl, requests } = await endpoint(t, options);
+    const report = await doctorEndpoint({ baseUrl, checks: ['C2'] });
+    assert.equal(check(report, 'C2').status, 'PASS');
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.url.pathname, '/v1/chat/completions');
+    assert.equal(request.body.stream, true);
+    assert.equal(request.body.max_tokens, 32);
+  }
+});
+
+test('C2 fails on a reasoning-only completion that claims stop', async (t) => {
+  const { doctorEndpoint } = await api();
+  const privateText = 'never include this reasoning in a report';
+  for (const options of [
+    { reasoningDeltas: [{ reasoning_content: privateText, content: null }] },
+    { reasoningDeltas: [{ reasoning: privateText, content: '   ' }] },
+    { reasoningDeltas: [{ content: '<think>' + privateText }, { content: '</think>' }] },
+    { reasoningDeltas: [], reasoningUsage: { completion_tokens_details: { reasoning_tokens: 32 } } },
+  ]) {
+    const { baseUrl } = await endpoint(t, options);
+    const report = await doctorEndpoint({ baseUrl, checks: ['C2'] });
+    const result = check(report, 'C2');
+    assert.equal(result.status, 'FAIL');
+    assert.equal(result.severity, 'P0');
+    assert.match(result.message, /reasoning.*stop/i);
+    assert.ok(!JSON.stringify(report).includes(privateText));
+  }
+});
+
+test('C2 warns when an empty length cutoff has no evidence of exhaustion', async (t) => {
+  const { doctorEndpoint } = await api();
+  const { baseUrl } = await endpoint(t, { reasoningDeltas: [], reasoningFinish: 'length' });
+  const result = check(await doctorEndpoint({ baseUrl, checks: ['C2'] }), 'C2');
+  assert.equal(result.status, 'WARN');
+  assert.equal(result.severity, 'P1');
+});
+
+test('C8 passes stable identity using two identical seeded requests', async (t) => {
+  const { doctorEndpoint } = await api();
+  const { baseUrl, requests } = await endpoint(t, { reportModel: 'resolved-model' });
+  const report = await doctorEndpoint({ baseUrl, model, checks: ['C8'] });
+  assert.equal(check(report, 'C8').status, 'PASS');
+  assert.equal(requests.length, 2);
+  const [first, second] = requests;
+  assert.equal(first.url.pathname, '/v1/chat/completions');
+  assert.equal(second.url.pathname, first.url.pathname);
+  assert.equal(first.body.stream, true);
+  assert.equal(first.body.seed, 42);
+  assert.equal(first.body.temperature, 0);
+  assert.equal(first.raw, second.raw);
+});
+
+test('C8 detects a model swap even when the fingerprint is stable', async (t) => {
+  const { doctorEndpoint } = await api();
+  const { baseUrl } = await endpoint(t, {
+    seededIdentities: [{ providerModel: model }, { providerModel: 'another-model' }],
+  });
+  const result = check(await doctorEndpoint({ baseUrl, checks: ['C8'] }), 'C8');
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.severity, 'P0');
+  assert.match(result.message, /model/i);
+});
+
+test('C8 skips when neither identity field can be compared', async (t) => {
+  const { auditSseText, doctorEndpoint } = await api();
+  const capture = chatFrames({ deltas: [{ content: 'READY' }] }).join('');
+  assert.equal(check(auditSseText(capture, { checks: ['C8'] }), 'C8').status, 'SKIP');
+
+  const missing = { providerModel: null, providerFingerprint: null };
+  const { baseUrl } = await endpoint(t, { seededIdentities: [missing, missing] });
+  const result = check(await doctorEndpoint({ baseUrl, checks: ['C8'] }), 'C8');
+  assert.equal(result.status, 'SKIP');
+});
+
+test('C8 rejects a seeded sample that ends before completion', async (t) => {
+  const { doctorEndpoint } = await api();
+  const { baseUrl } = await endpoint(t, {
+    seededIdentities: [{}, { incomplete: true }],
+  });
+  const result = check(await doctorEndpoint({ baseUrl, checks: ['C8'] }), 'C8');
+  assert.equal(result.status, 'FAIL');
+  assert.equal(result.severity, 'P0');
+  assert.match(result.message, /finish reason/);
+});
+
+test('relay CLI and JUnit expose C2 failures and C8 fingerprint drift', async (t) => {
+  const { baseUrl } = await endpoint(t, {
+    reasoningDeltas: [{ reasoning: 'Private reasoning.' }],
+    seededIdentities: [{ providerFingerprint: fingerprint }, { providerFingerprint: 'fp_other' }],
+  });
+  const dir = await mkdtemp(join(tmpdir(), 'inferdiff-js-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const junitPath = join(dir, 'relay.xml');
+  const help = await runCli(['--help']);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--profile quick\|relay\|full/);
+  assert.match(help.stdout, /--only .*C2.*C8/);
+
+  const relay = await runCli(['doctor', baseUrl, '--profile', 'relay', '--json', '--out-junit', junitPath]);
+  assert.equal(relay.code, 2);
+  const report = json(relay.stdout);
+  assert.equal(report.profile, 'relay');
+  assert.equal(check(report, 'C2').status, 'FAIL');
+  assert.equal(check(report, 'C8').status, 'WARN');
+  const junit = await readFile(junitPath, 'utf8');
+  assert.match(junit, /<testsuite[^>]*tests="7" failures="1"/);
+  assert.match(junit, /name="C2 REASONING_STARVATION">\s*<failure type="P0"/);
+  assert.match(junit, /name="C8 MODEL_SWAP_DRIFT">\s*<system-out>[^<]*system_fingerprint/);
+
+  const args = ['doctor', baseUrl, '--only', 'C8', '--json'];
+  const relaxed = await runCli(args);
+  const strict = await runCli([...args, '--strict']);
+  assert.equal(relaxed.code, 0);
+  assert.equal(strict.code, 3);
+  const drift = check(json(strict.stdout), 'C8');
+  assert.equal(drift.status, 'WARN');
+  assert.equal(drift.severity, 'P1');
+  assert.match(drift.message, /system_fingerprint/);
 });
 
 test('a falsely completed Responses tool call fails C1 and exits 2', async (t) => {

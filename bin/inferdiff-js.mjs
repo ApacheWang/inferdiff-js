@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 
 const USAGE = `Usage
   inferdiff-js doctor <base_url> [--model NAME] [--api-key KEY|$ENV]
-    [--profile quick|full] [--protocol openai|anthropic|gemini] [--only C1,C4,...]
+    [--profile quick|relay|full] [--protocol openai|anthropic|gemini] [--only C2,C8,...]
     [--json] [--out-md FILE] [--out-junit FILE] [--strict] [--no-color]
   inferdiff-js compare --a-url URL --b-url URL [--a-model NAME] [--b-model NAME]
     [--json] [--out-md FILE]

@@ -1,12 +1,14 @@
 export type Protocol = 'openai' | 'anthropic' | 'gemini';
-export type Profile = 'quick' | 'full';
-export type CheckId = 'C1' | 'C4' | 'C5' | 'C6' | 'C7' | 'C9' | 'C10';
+export type Profile = 'quick' | 'relay' | 'full';
+export type CheckId = 'C1' | 'C2' | 'C4' | 'C5' | 'C6' | 'C7' | 'C8' | 'C9' | 'C10';
 export type CheckName =
   | 'TOOL_CALL_BUDGET_CLIP'
+  | 'REASONING_STARVATION'
   | 'STREAM_INCLUDE_USAGE_CONTRACT'
   | 'INITIAL_ROLE_AND_TOOL_INDEX'
   | 'UTF8_MULTIBYTE_INTEGRITY'
   | 'FAKE_STREAMING_BUFFER'
+  | 'MODEL_SWAP_DRIFT'
   | 'ANTHROPIC_STREAM_CONTRACT'
   | 'GEMINI_STREAM_CONTRACT';
 export type Severity = 'P0' | 'P1';
@@ -14,13 +16,13 @@ export type CheckStatus = 'PASS' | 'FAIL' | 'WARN' | 'SKIP';
 export type Grade = 'A+' | 'A' | 'F' | 'N/A';
 
 export interface CompareOptions {
-  /** Defaults to 'quick'. 'full' allows a longer OpenAI timing probe. */
+  /** Defaults to 'quick'. 'relay' and 'full' include C2 and C8 for OpenAI. */
   profile?: Profile;
   /** Wire protocol. Defaults to 'openai'. */
   protocol?: Protocol;
   /** Deadline for each HTTP request and its stream body. Defaults to 30,000 ms. */
   timeoutMs?: number;
-  /** Check IDs to run. By default, all checks for the selected protocol run. */
+  /** Override the default checks for the selected protocol and profile. */
   checks?: readonly CheckId[];
 }
 

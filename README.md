@@ -1,5 +1,7 @@
 # inferdiff-js
 
+[![CI](https://github.com/ApacheWang/inferdiff-js/actions/workflows/ci.yml/badge.svg)](https://github.com/ApacheWang/inferdiff-js/actions/workflows/ci.yml)
+
 Check whether a streaming LLM endpoint delivers the contract your application expects. `inferdiff-js` tests OpenAI-compatible Chat Completions and Responses, Anthropic Messages, and Gemini `streamGenerateContent` over SSE. It runs on Node.js 20+ with zero runtime dependencies and ships TypeScript declarations.
 
 检查流式 LLM 接口是否符合应用所依赖的协议约定。`inferdiff-js` 支持通过 SSE 测试 OpenAI 兼容的 Chat Completions 和 Responses、Anthropic Messages，以及 Gemini `streamGenerateContent`。需要 Node.js 20+，无运行时依赖，内置 TypeScript 类型声明。
@@ -12,6 +14,7 @@ Run a probe against your relay. Use the URL before the API route, with its versi
 
 ```sh
 npx inferdiff-js doctor http://localhost:3000/v1 --model gpt-4o-mini --profile full --out-md report.md --out-junit report.xml
+npx inferdiff-js doctor http://localhost:3000/v1 --only C2,C8 --strict --json
 npx inferdiff-js doctor https://api.anthropic.com --protocol anthropic --only C9 --json
 npx inferdiff-js doctor https://generativelanguage.googleapis.com --protocol gemini --only C10 --json
 npx inferdiff-js compare --a-url http://localhost:3000/v1 --b-url http://localhost:3001/v1 --json
@@ -25,9 +28,9 @@ Reports redact supplied credentials and recognized key or authorization fields. 
 
 报告会对传入的密钥和可识别的凭据字段进行脱敏。Gemini 请求通过 `x-goog-api-key` 请求头传递密钥。
 
-`doctor` defaults to the `quick` profile and runs the checks for the selected protocol. The `full` profile allows a longer OpenAI timing probe (`C7`). The default models are `gpt-4o-mini`, `claude-haiku-4-5`, and `gemini-2.5-flash` for OpenAI, Anthropic, and Gemini. Select other models with `--model`. Use `--only C1,C4` to limit the run, or `--no-color` for plain terminal output.
+`doctor` defaults to the `quick` profile. For OpenAI-compatible endpoints, `relay` adds `C2` and `C8`. The `full` profile runs the same checks as `relay` with a larger output budget for the timing probe (`C7`). Anthropic and Gemini run their own checks in each profile. The default models are `gpt-4o-mini`, `claude-haiku-4-5`, and `gemini-2.5-flash` for OpenAI, Anthropic, and Gemini. Select other models with `--model`. Use `--only C2,C8` to select checks directly, or `--no-color` for plain terminal output.
 
-`doctor` 默认使用 `quick`，执行当前协议对应的检查。`full` 会提高 OpenAI 时序探测（`C7`）的输出上限。可以用 `--model` 指定模型，用 `--only C1,C4` 限制检查项，或用 `--no-color` 输出无颜色的终端报告。
+`doctor` 默认使用 `quick`。对于 OpenAI 兼容接口，`relay` 会增加 `C2` 和 `C8`，`full` 还会提高时序探测（`C7`）的输出上限。Anthropic 和 Gemini 在各配置下都运行各自的检查项。可以用 `--model` 指定模型，用 `--only C2,C8` 直接选择检查项，或用 `--no-color` 输出无颜色的终端报告。
 
 | Exit | Meaning / 含义 |
 | --- | --- |
@@ -71,15 +74,21 @@ Use `auditSseText(rawSse, { protocol, checks })` to verify an SSE capture withou
 | ID | Contract / 协议约定 |
 | --- | --- |
 | `C1` | Tool-call token budget in Chat Completions and Responses / Chat Completions 和 Responses 的工具调用截断 |
+| `C2` | Reasoning uses the output budget while the visible reply stays empty / 推理消耗输出预算但可见回复为空 |
 | `C4` | Trailing usage chunk and token accounting / 尾部用量块与 token 统计 |
 | `C5` | Opening assistant role and contiguous parallel tool indices / 开头的 assistant 角色与连续的并行工具索引 |
 | `C6` | CJK text and four-byte emoji survive streaming UTF-8 decoding / 流式 UTF-8 解码保留中日韩文字与四字节表情 |
 | `C7` | Time to first token and burst delivery / 首 token 延迟与集中发送 |
+| `C8` | Model identity and fingerprint drift across identical seeded requests / 相同种子的同一请求之间的模型身份与指纹漂移 |
 | `C9` | Anthropic message lifecycle and token-limit stop reason / Anthropic 消息生命周期与截断原因 |
 | `C10` | Gemini token-limit finish reason and usage metadata / Gemini 截断原因与用量元数据 |
 
+`C2` treats an empty reply reported as `stop` as a P0 breach and accepts a `length` cutoff supported by reasoning or token usage. `C8` reports a model swap as a P0 breach and fingerprint-only drift as a P1 warning. `C8` requires two live requests and skips on a single offline capture.
+
+`C2` 将空回复却报告 `stop` 视为 P0 违约，并接受有推理内容或 token 用量支持的 `length` 截断。`C8` 将模型切换判为 P0 违约，将仅有指纹的漂移判为 P1 警告。`C8` 需要两次在线请求，审计单个离线记录时会跳过。
+
 ## Local tests / 本地测试
 
-Run `npm test` from the checkout. On Windows with Node.js 20, use `node --test tests/inferdiff.test.mjs` to pass the file path directly.
+Run `node --test` from the checkout. To check the TypeScript declarations, run `npx --yes -p typescript tsc --noEmit`.
 
-在项目目录中运行 `npm test`。Windows 下使用 Node.js 20 时，运行 `node --test tests/inferdiff.test.mjs`，直接传入文件路径。
+在项目目录中运行 `node --test`。运行 `npx --yes -p typescript tsc --noEmit` 检查 TypeScript 类型声明。
