@@ -1,11 +1,25 @@
+import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { createServer, request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest, validateHeaderValue } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { Readable } from 'node:stream';
 import { createProxyObserver } from './proxy-observer.mjs';
+import { dashboardCsp, dashboardHtml } from './proxy-ui.mjs';
 import { createRedactor, InferdiffError, isCredentialName } from './redact.mjs';
 
-const STATUS_PATH = '/_inferdiff/status';
+const UI_PATH = '/_inferdiff';
+const STATUS_PATH = `${UI_PATH}/status`;
+const EVENT_PREFIX = `${UI_PATH}/event/`;
+const CLEAR_PATH = `${UI_PATH}/clear`;
 const HISTORY_LIMIT = 100;
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const DEFAULT_TIMEOUT_MS = 120_000;
+const FINDING_DESCRIPTIONS = {
+  D1: 'Malformed tool arguments reported as a successful completion.',
+  D2: 'Unicode replacement character (U+FFFD) in the stream.',
+  D3: 'Parallel tool calls shared an index.',
+  D4: 'Missing trailing Chat Completions usage when requested.',
+};
 const ROUTES = [
   ['/chat/completions', 'openai-chat'],
   ['/responses', 'openai-responses'],
@@ -22,14 +36,37 @@ function parseUrl(value) {
   try { return new URL(value); } catch { return null; }
 }
 
+function upstreamUrl(value, label) {
+  const target = parseUrl(value);
+  if (!target || !['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash) {
+    throw new InferdiffError('USAGE', `${label} must be an absolute HTTP or HTTPS URL without user credentials or a fragment.`);
+  }
+  return target;
+}
+
 function proxyOptions(options) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new InferdiffError('USAGE', 'Proxy options must be an object.');
   }
-  const { upstream, host = '127.0.0.1', port = 8787, logJsonl } = options;
-  const target = parseUrl(upstream);
-  if (!target || !['http:', 'https:'].includes(target.protocol) || target.username || target.password || target.hash) {
-    throw new InferdiffError('USAGE', 'Upstream must be an absolute HTTP or HTTPS URL without user credentials or a fragment.');
+  const {
+    upstream, host = '127.0.0.1', port = 8787, logJsonl, ui = true,
+    fallbackUrl, fallbackApiKey, timeoutMs = DEFAULT_TIMEOUT_MS,
+  } = options;
+  const target = upstreamUrl(upstream, 'Upstream');
+  const fallback = fallbackUrl === undefined ? null : upstreamUrl(fallbackUrl, 'Fallback upstream');
+  if (fallbackApiKey !== undefined) {
+    if (!fallback) throw new InferdiffError('USAGE', 'A fallback API key requires a fallback URL.');
+    try {
+      if (typeof fallbackApiKey !== 'string' || !fallbackApiKey.trim() || /[\u0000-\u001f\u007f-\u009f]/.test(fallbackApiKey)) {
+        throw new Error();
+      }
+      validateHeaderValue('authorization', fallbackApiKey);
+    } catch {
+      throw new InferdiffError('USAGE', 'Invalid fallback API key.');
+    }
+  }
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new InferdiffError('USAGE', 'The proxy timeout must be a positive integer in milliseconds (up to 2147483647).');
   }
   if (typeof host !== 'string' || !host.trim() || !Number.isInteger(port) || port < 0 || port > 65535) {
     throw new InferdiffError('USAGE', 'Proxy requires a listen host and a port from 0 to 65535.');
@@ -37,7 +74,10 @@ function proxyOptions(options) {
   if (logJsonl !== undefined && (typeof logJsonl !== 'string' || !logJsonl.trim())) {
     throw new InferdiffError('USAGE', 'The JSONL log requires a file name.');
   }
-  return { target, host, port, logJsonl };
+  if (typeof ui !== 'boolean') {
+    throw new InferdiffError('USAGE', 'The proxy UI option must be a boolean.');
+  }
+  return { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs };
 }
 
 function forwardHeaders(source) {
@@ -53,6 +93,22 @@ function destination(upstream, incoming) {
   for (const name of new Set(incoming.searchParams.keys())) target.searchParams.delete(name);
   for (const [name, value] of incoming.searchParams) target.searchParams.append(name, value);
   return target;
+}
+
+function replaceAuth(headers, target, key) {
+  let replaced = false;
+  for (const [name, value] of Object.entries(headers)) {
+    if (!isCredentialName(name)) continue;
+    const scheme = name === 'authorization' ? value.trim().match(/^(\S+)\s+\S/)?.[1] : undefined;
+    headers[name] = scheme ? `${scheme} ${key}` : key;
+    replaced = true;
+  }
+  for (const name of new Set(target.searchParams.keys())) {
+    if (!isCredentialName(name)) continue;
+    target.searchParams.set(name, key);
+    replaced = true;
+  }
+  if (!replaced) headers.authorization = `Bearer ${key}`;
 }
 
 function dialectFor(path) {
@@ -145,18 +201,54 @@ function sendJson(response, status, payload) {
   response.end(JSON.stringify(payload));
 }
 
-function upstreamRequest(request, response, target, initialDialect, finish) {
+function medianTtft(events) {
+  const values = events.map(event => event.ttft_ms).filter(value => value !== null).sort((a, b) => a - b);
+  const middle = Math.floor(values.length / 2);
+  if (!values.length) return null;
+  return values.length % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+}
+
+function issueMarkdown(event) {
+  const findings = event.findings.map(({ id, severity }) => `- **${id} (${severity})** ${FINDING_DESCRIPTIONS[id]}`);
+  return [
+    '## inferdiff-js proxy report', '',
+    `- Route: \`${event.path}\``,
+    `- HTTP status: ${event.status}`,
+    `- SSE dialect: ${event.dialect ?? '—'}`,
+    `- Upstream: ${event.failover_used ? 'fallback' : 'primary'}`,
+    `- Time to first generated delta: ${event.ttft_ms === null ? '—' : `${event.ttft_ms} ms`}`,
+    `- Total time: ${event.total_ms} ms`,
+    `- SSE frames inspected: ${event.frame_count}`,
+    '', '### Findings', '',
+    ...(findings.length ? findings : ['No contract findings.']), '',
+  ].join('\n');
+}
+
+function clearOriginAllowed(request) {
+  const { origin, host } = request.headersDistinct;
+  if (origin === undefined) return true;
+  if (origin.length !== 1 || host?.length !== 1) return false;
+  const local = parseUrl(`http://${host[0]}`);
+  return local !== null && local.href === `${local.origin}/` && origin[0] === local.origin;
+}
+
+function upstreamRequest(request, response, { target, fallback, fallbackApiKey, timeoutMs }, onFailover, finish) {
   const headers = forwardHeaders(request.headers);
   delete headers.host;
   headers['accept-encoding'] = 'identity';
+  // Preserve request framing on both attempts, including chunked bodies on methods such as DELETE.
+  if (fallback && request.headers['transfer-encoding']) headers['transfer-encoding'] = request.headers['transfer-encoding'];
+  const primaryDialect = dialectFor(target.pathname);
+  const fallbackDialect = fallback ? dialectFor(fallback.pathname) : undefined;
   const requestEncoding = request.headers['content-encoding'] ?? 'identity';
-  const inspectUsage = (initialDialect === null || initialDialect === 'openai-chat')
-    && requestEncoding.toLowerCase() === 'identity'
+  const inspectUsage = requestEncoding.toLowerCase() === 'identity'
+    && [primaryDialect, fallbackDialect].some(dialect => dialect === null || dialect === 'openai-chat')
     ? usageInspector() : null;
-  const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
-  let upstream;
-  let source;
+  let replayChunks = fallback ? [] : null;
+  let active;
   let observer;
+  let streaming = false;
+  let failoverUsed = false;
   let ttft = null;
   const started = performance.now();
 
@@ -164,6 +256,8 @@ function upstreamRequest(request, response, target, initialDialect, finish) {
     finish({
       status: response.headersSent ? response.statusCode : 499,
       dialect: observer?.dialect ?? null,
+      streaming,
+      failover_used: failoverUsed,
       ttft_ms: ttft,
       total_ms: Math.round(performance.now() - started),
       frame_count: observer?.frameCount ?? 0,
@@ -171,73 +265,135 @@ function upstreamRequest(request, response, target, initialDialect, finish) {
     });
   }
 
-  function fail() {
+  function stopAttempt() {
+    const attempt = active;
+    active = undefined;
+    if (!attempt) return;
+    clearTimeout(attempt.timer);
+    if (attempt.upstream) request.unpipe(attempt.upstream);
+    attempt.payload?.destroy();
+    attempt.source?.destroy();
+    attempt.upstream?.destroy();
+  }
+
+  function failClient() {
+    replayChunks = null;
     if (response.destroyed || response.writableEnded) return;
-    if (response.headersSent) response.destroy();
-    else sendJson(response, 502, { error: 'Could not complete the upstream request.' });
+    if (response.headersSent) {
+      response.destroy();
+    } else {
+      response.setHeader('x-inferdiff-upstream', failoverUsed ? 'fallback' : 'primary');
+      sendJson(response, 502, { error: 'Could not complete the upstream request.' });
+    }
   }
 
   response.once('finish', record);
   response.once('close', () => {
     if (response.writableFinished) return;
-    source?.destroy();
-    upstream?.destroy();
+    replayChunks = null;
+    stopAttempt();
     record();
   });
-  response.on('error', () => upstream?.destroy());
+  response.on('error', stopAttempt);
   request.on('error', () => {
-    upstream?.destroy();
-    fail();
+    stopAttempt();
+    failClient();
+  });
+  if (inspectUsage || fallback) request.on('data', chunk => {
+    inspectUsage?.write(chunk);
+    replayChunks?.push(chunk);
   });
 
-  try {
-    upstream = send(target, { method: request.method, headers }, (incoming) => {
-      source = incoming;
-      if (response.destroyed || response.writableEnded) {
-        incoming.destroy();
-        return;
-      }
-      const type = incoming.headers['content-type'] ?? '';
-      const encoding = incoming.headers['content-encoding'] ?? 'identity';
-      if (/^text\/event-stream(?:\s*;|\s*$)/i.test(type) && encoding.toLowerCase() === 'identity') {
-        observer = createProxyObserver(initialDialect, false);
-      }
-      incoming.on('error', fail);
-      response.writeHead(incoming.statusCode, forwardHeaders(incoming.headers));
-      response.flushHeaders();
-      incoming.on('data', (chunk) => {
-        if (!response.write(chunk)) {
-          incoming.pause();
-          response.once('drain', () => incoming.resume());
+  function sendAttempt(endpoint, isFallback) {
+    if (response.destroyed || response.writableEnded || (request.destroyed && !request.complete)) return;
+    const attempt = {};
+    active = attempt;
+    const role = isFallback ? 'fallback' : 'primary';
+    const outgoingHeaders = { ...headers };
+    if (isFallback) {
+      failoverUsed = true;
+      onFailover();
+      if (fallbackApiKey !== undefined) replaceAuth(outgoingHeaders, endpoint, fallbackApiKey);
+    }
+
+    function fail(retryable = true) {
+      if (active !== attempt || response.destroyed || response.writableEnded) return;
+      stopAttempt();
+      if (retryable && fallback && !isFallback && !response.headersSent) {
+        if (request.readableEnded) sendAttempt(fallback, true);
+        else {
+          request.once('end', () => sendAttempt(fallback, true));
+          request.resume();
         }
-        if (observer) {
-          const arrival = performance.now();
-          observer.write(chunk);
-          if (ttft === null && observer.hasToken) ttft = Math.round(arrival - started);
+      } else {
+        request.resume();
+        failClient();
+      }
+    }
+
+    try {
+      const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
+      attempt.upstream = send(endpoint, { method: request.method, headers: outgoingHeaders }, (incoming) => {
+        incoming.on('error', () => fail());
+        if (active !== attempt || response.destroyed || response.writableEnded) {
+          incoming.destroy();
+          return;
         }
+        attempt.source = incoming;
+        if (fallback && !isFallback && RETRYABLE_STATUSES.has(incoming.statusCode)) {
+          fail();
+          return;
+        }
+        clearTimeout(attempt.timer);
+        replayChunks = null;
+        const type = incoming.headers['content-type'] ?? '';
+        const encoding = incoming.headers['content-encoding'] ?? 'identity';
+        streaming = /^text\/event-stream(?:\s*;|\s*$)/i.test(type);
+        if (streaming && encoding.toLowerCase() === 'identity') {
+          observer = createProxyObserver(isFallback ? fallbackDialect : primaryDialect, false);
+        }
+        response.writeHead(incoming.statusCode, { ...forwardHeaders(incoming.headers), 'x-inferdiff-upstream': role });
+        response.flushHeaders();
+        incoming.on('data', (chunk) => {
+          if (!response.write(chunk)) {
+            incoming.pause();
+            response.once('drain', () => incoming.resume());
+          }
+          if (observer) {
+            const arrival = performance.now();
+            observer.write(chunk);
+            if (ttft === null && observer.hasToken) ttft = Math.round(arrival - started);
+          }
+        });
+        incoming.once('end', () => {
+          observer?.end(inspectUsage?.requested ?? false);
+          if (ttft === null && observer?.hasToken) ttft = Math.round(performance.now() - started);
+          response.end();
+        });
       });
-      incoming.once('end', () => {
-        observer?.end(inspectUsage?.requested ?? false);
-        if (ttft === null && observer?.hasToken) ttft = Math.round(performance.now() - started);
-        response.end();
+      attempt.upstream.on('error', () => fail());
+      attempt.upstream.once('upgrade', (_incoming, socket) => {
+        socket.destroy();
+        fail(false);
       });
-    });
-    upstream.on('error', fail);
-    upstream.once('upgrade', (_incoming, socket) => {
-      socket.destroy();
-      fail();
-    });
-    if (inspectUsage) request.on('data', chunk => inspectUsage.write(chunk));
-    request.pipe(upstream);
-  } catch {
-    upstream?.destroy();
-    request.resume();
-    fail();
+      if (fallback) attempt.timer = setTimeout(fail, timeoutMs);
+      if (isFallback) {
+        attempt.payload = Readable.from(replayChunks, { objectMode: false });
+        attempt.upstream.once('close', () => attempt.payload.destroy());
+        attempt.payload.pipe(attempt.upstream);
+      } else {
+        request.pipe(attempt.upstream);
+      }
+    } catch {
+      fail(false);
+    }
   }
+
+  sendAttempt(target, false);
 }
 
 export async function startProxyServer(options) {
-  const { target, host, port, logJsonl } = proxyOptions(options);
+  const { target, fallback, fallbackApiKey, host, port, logJsonl, ui, timeoutMs } = proxyOptions(options);
   let log;
   if (logJsonl !== undefined) {
     try {
@@ -247,9 +403,9 @@ export async function startProxyServer(options) {
     }
   }
 
-  const upstreamSecrets = querySecrets(target);
+  const upstreamSecrets = [...querySecrets(target), ...(fallback ? querySecrets(fallback) : []), fallbackApiKey];
   const events = [];
-  const counters = { requests_total: 0, p0_breaches: 0, p1_warnings: 0 };
+  const counters = { requests_total: 0, streaming_requests: 0, p0_breaches: 0, p1_warnings: 0, failovers_total: 0 };
   let pendingLog = Promise.resolve();
   let reportedLogError = false;
   const server = createServer((request, response) => {
@@ -259,16 +415,45 @@ export async function startProxyServer(options) {
       return;
     }
     if (request.method === 'GET' && incoming.pathname === STATUS_PATH) {
-      sendJson(response, 200, { ...counters, events });
+      sendJson(response, 200, { ...counters, median_ttft_ms: medianTtft(events), events });
+      return;
+    }
+    const pathName = incoming.pathname;
+    const isDashboard = pathName === UI_PATH || pathName === `${UI_PATH}/`;
+    const isEvent = pathName.startsWith(EVENT_PREFIX);
+    if (isDashboard || isEvent || pathName === CLEAR_PATH || pathName === STATUS_PATH) {
+      if (ui && request.method === 'GET' && isDashboard) {
+        response.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': dashboardCsp,
+          'cache-control': 'no-store',
+        });
+        response.end(dashboardHtml);
+      } else if (ui && request.method === 'GET' && isEvent) {
+        const event = events.find(item => item.id === pathName.slice(EVENT_PREFIX.length));
+        if (event) sendJson(response, 200, { ...event, issue_markdown: issueMarkdown(event) });
+        else sendJson(response, 404, { error: 'Event not found.' });
+      } else if (ui && request.method === 'POST' && pathName === CLEAR_PATH) {
+        if (clearOriginAllowed(request)) {
+          events.length = 0;
+          response.writeHead(204, { 'cache-control': 'no-store' }).end();
+        } else {
+          sendJson(response, 403, { error: 'Forbidden origin.' });
+        }
+      } else {
+        sendJson(response, 404, { error: 'Not found.' });
+      }
       return;
     }
     counters.requests_total++;
     const endpoint = destination(target, incoming);
     const path = reportPath(incoming, request.headersDistinct, upstreamSecrets);
-    upstreamRequest(request, response, endpoint, dialectFor(endpoint.pathname), (summary) => {
-      const event = { path, ...summary };
+    const destinations = { target: endpoint, fallback: fallback && destination(fallback, incoming), fallbackApiKey, timeoutMs };
+    upstreamRequest(request, response, destinations, () => { counters.failovers_total++; }, (summary) => {
+      const event = { id: randomUUID(), path, ...summary };
       events.push(event);
       if (events.length > HISTORY_LIMIT) events.shift();
+      if (event.streaming) counters.streaming_requests++;
       for (const { severity } of event.findings) {
         if (severity === 'P0') counters.p0_breaches++;
         else counters.p1_warnings++;

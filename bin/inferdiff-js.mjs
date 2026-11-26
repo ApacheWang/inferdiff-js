@@ -10,6 +10,7 @@ const USAGE = `Usage
   inferdiff-js compare --a-url URL --b-url URL [--a-model NAME] [--b-model NAME]
     [--json] [--out-md FILE]
   inferdiff-js proxy --upstream URL [--host HOST] [--port PORT] [--log-jsonl FILE]
+    [--fallback-url URL|env:NAME] [--fallback-api-key KEY|env:NAME] [--no-ui]
   inferdiff-js --version
 `;
 
@@ -33,7 +34,10 @@ const compareOptions = {
   'a-model': text,
   'b-model': text,
 };
-const proxyOptions = { upstream: text, host: text, port: text, 'log-jsonl': text, help: flag };
+const proxyOptions = {
+  upstream: text, host: text, port: text, 'log-jsonl': text, help: flag,
+  'fallback-url': text, 'fallback-api-key': text, 'no-ui': flag,
+};
 const commandOptions = new Map([
   ['doctor', doctorOptions],
   ['compare', compareOptions],
@@ -58,6 +62,14 @@ function doctorKey(value, protocol) {
   return reference ? process.env[reference[1] ?? reference[2]] : value;
 }
 
+function proxyValue(value) {
+  if (value?.startsWith('env:')) {
+    const name = value.slice(4);
+    value = /^[a-z_]\w*$/i.test(name) ? process.env[name] : undefined;
+  }
+  return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
 function usageError(message) {
   process.stderr.write(`inferdiff-js: ${message}\n${USAGE}`);
   return 1;
@@ -76,11 +88,25 @@ async function runProxy(values) {
   if (port !== undefined && (!/^\d+$/.test(values.port) || port > 65535)) {
     return usageError('Proxy port must be a whole number from 0 to 65535.');
   }
+  const fallbackUrl = proxyValue(values['fallback-url']);
+  const fallbackApiKey = proxyValue(values['fallback-api-key']);
+  if (values['fallback-url'] !== undefined && fallbackUrl === undefined) {
+    return usageError('The fallback URL is empty or its environment variable is unavailable.');
+  }
+  if (values['fallback-api-key'] !== undefined && fallbackApiKey === undefined) {
+    return usageError('The fallback API key is empty or its environment variable is unavailable.');
+  }
+  if (fallbackApiKey !== undefined && fallbackUrl === undefined) {
+    return usageError('--fallback-api-key requires --fallback-url.');
+  }
 
   let proxy;
   try {
     const { startProxyServer } = await import('../src/index.mjs');
-    proxy = await startProxyServer({ upstream: values.upstream, host: values.host, port, logJsonl: values['log-jsonl'] });
+    proxy = await startProxyServer({
+      upstream: values.upstream, host: values.host, port, logJsonl: values['log-jsonl'],
+      fallbackUrl, fallbackApiKey, ui: !values['no-ui'],
+    });
   } catch {
     process.stderr.write('inferdiff-js: Could not start the proxy.\n');
     return 1;

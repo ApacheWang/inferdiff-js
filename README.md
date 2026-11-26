@@ -73,6 +73,35 @@ The proxy requests uncompressed upstream SSE for inspection and passes through a
 | `D3` · P1 | Parallel tool calls sharing an index / 并行工具调用索引冲突 |
 | `D4` · P1 | Missing trailing Chat Completions usage when `stream_options.include_usage` is `true` / Chat Completions 请求了流末用量，但上游未返回用量块 |
 
+### Local dashboard / 本地仪表板
+
+Open `/_inferdiff/` or `/_inferdiff` on the proxy to see live request counts, findings, and failovers. Median time to first token (TTFT) uses the measurements in the most recent 100 summaries. The dashboard uses built-in assets and works without a CDN. Switch between English and 中文, turn auto-refresh on or off, or filter for P0 breaches and failovers. Select an event to inspect its D1–D4 findings and copy redacted issue Markdown.
+
+在代理上打开 `/_inferdiff/` 或 `/_inferdiff`，即可查看实时请求数、检测结果和故障切换次数。首个 token 延迟（TTFT）的中位数根据最近 100 条摘要中有记录的数值计算。仪表板使用内置资源，无需 CDN。可切换中英文、开启或关闭自动刷新，并筛选 P0 违约或故障切换事件。选择事件即可查看 D1–D4 检测结果并复制脱敏的 Markdown 问题报告。
+
+Use `GET /_inferdiff/event/<id>` for redacted details and `issue_markdown`, or `POST /_inferdiff/clear` to erase the in-memory history. Clearing keeps aggregate counters and existing JSONL entries. Cross-origin clear requests receive HTTP 403. Pass `--no-ui` or `ui: false` to disable the dashboard and its event endpoints. `/_inferdiff/status` remains available.
+
+通过 `GET /_inferdiff/event/<id>` 获取脱敏详情和 `issue_markdown`，或通过 `POST /_inferdiff/clear` 清空内存中的历史记录。清空操作保留汇总计数和已有的 JSONL 条目。跨源清空请求返回 HTTP 403。传入 `--no-ui` 或 `ui: false` 可关闭仪表板及其事件接口，`/_inferdiff/status` 仍可使用。
+
+### Upstream failover / 上游故障切换
+
+```sh
+npx inferdiff-js proxy --upstream https://api.openai.com \
+  --fallback-url env:INFERDIFF_FALLBACK_URL --fallback-api-key env:INFERDIFF_FALLBACK_KEY
+```
+
+With `--fallback-url` enabled, the proxy retains the request body in memory for one replay. It retries on a connection error, a timeout before response headers, or HTTP 429, 502, 503, or 504, provided it has sent no response bytes to the client. Each upstream attempt has a 120-second pre-response timeout by default. Once a stream starts, all arriving SSE bytes are forwarded immediately. Findings such as D1 are recorded without replaying the request.
+
+启用 `--fallback-url` 后，代理会在内存中保留请求体，以便重放一次。在尚未向客户端发送响应字节的情况下，遇到连接错误、收到响应头前超时，或上游返回 HTTP 429、502、503、504 时，代理会尝试备用上游。每次尝试默认等待响应头最多 120 秒。流开始后，SSE 字节到达即转发。D1 等检测结果仅记录，不触发重放。
+
+Both flags accept a literal value or `env:NAME`. With `--fallback-api-key` set, the fallback request uses that key in its existing credential headers or query parameters, with Bearer auth as the default. Without a fallback key, the proxy forwards the client's credentials as usual. With Node, use `startProxyServer({ upstream, fallbackUrl, fallbackApiKey, timeoutMs })` to supply the URL and raw key and optionally override the timeout.
+
+两个参数都接受字面值或 `env:NAME`。指定 `--fallback-api-key` 后，备用请求会在原有的凭据请求头或查询参数中使用该密钥，默认采用 Bearer 认证。省略该参数时，代理照常转发客户端凭据。Node 应用可调用 `startProxyServer({ upstream, fallbackUrl, fallbackApiKey, timeoutMs })`，传入网址和原始密钥，并按需调整超时时间。
+
+`X-Inferdiff-Upstream` identifies the selected upstream as `primary` or `fallback`. Status reports `failovers_total`, and each event records `failover_used`. The dashboard, event reports, JSONL logs, and proxy diagnostics omit upstream URLs and credentials.
+
+`X-Inferdiff-Upstream` 用 `primary` 或 `fallback` 标明所选上游。状态接口提供 `failovers_total`，每条事件都会记录 `failover_used`。仪表板、事件报告、JSONL 日志和代理诊断信息均不包含上游网址或凭据。
+
 ## SDK and CI / SDK 与持续集成
 
 Install with `npm install --save-dev inferdiff-js`. Run your contract test in a server-side Node environment where the relay URL and API key are available.

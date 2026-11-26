@@ -134,12 +134,20 @@ export type Report = DoctorReport | AuditReport | CompareReport;
 export interface ProxyOptions {
   /** Absolute HTTP or HTTPS upstream URL. Incoming paths are appended to its path prefix. */
   upstream: string;
+  /** Optional HTTP or HTTPS upstream for one retry before the response reaches the client. */
+  fallbackUrl?: string;
+  /** Raw credential to use for fallback authentication. Requires fallbackUrl. */
+  fallbackApiKey?: string;
+  /** Timeout for each upstream attempt before response headers when failover is enabled. Defaults to 120,000 ms. */
+  timeoutMs?: number;
   /** Local interface to bind. Defaults to 127.0.0.1. */
   host?: string;
   /** Local port. Defaults to 8787. Use 0 to bind an available port. */
   port?: number;
   /** Optional file to append redacted JSONL request summaries to. */
   logJsonl?: string;
+  /** Serve the browser dashboard and its event endpoints. Defaults to true. */
+  ui?: boolean;
 }
 
 export interface ProxyServer {
